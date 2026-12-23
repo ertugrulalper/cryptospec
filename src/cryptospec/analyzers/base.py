@@ -37,6 +37,7 @@ DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
 
 DEFAULT_IGNORED_FILE_SUFFIXES: tuple[str, ...] = (".min.js", ".min.mjs")
 DEFAULT_MAX_FILE_BYTES: int = 2 * 1024 * 1024  # 2 MB
+OWASP_MIN_SCRYPT_N: int = 2**17  # 131,072 (OWASP minimum with r=8, p=1)
 
 PASSWORD_CONTEXT_KEYWORDS: frozenset[str] = frozenset(
     {
@@ -50,31 +51,114 @@ PASSWORD_CONTEXT_KEYWORDS: frozenset[str] = frozenset(
     }
 )
 
+PASSWORD_EXCLUSION_TOKENS: frozenset[str] = frozenset(
+    {
+        "token",
+        "reset",
+        "hint",
+        "policy",
+        "strength",
+        "expiry",
+        "expires",
+        "length",
+        "regex",
+        "error",
+        "msg",
+        "message",
+        "label",
+        "field",
+        "url",
+        "link",
+        "email",
+    }
+)
+
+SECURITY_HASH_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "secret",
+        "token",
+        "signature",
+        "sig",
+        "hmac",
+        "auth",
+        "verify",
+        "cert",
+        "certificate",
+        "credential",
+        "session",
+        "csrf",
+        "jwt",
+        "api_key",
+        "apikey",
+    }
+)
+
 SECURITY_RANDOM_KEYWORDS: frozenset[str] = frozenset(
     {
         "token",
         "secret",
-        "key",
         "password",
         "passwd",
         "pwd",
         "passphrase",
         "otp",
+        "totp",
         "nonce",
         "iv",
         "salt",
         "csrf",
-        "session",
-        "auth",
-        "reset",
-        "apikey",
-        "api_key",
-        "pin",
-        "code",
-        "bearer",
-        "cookie",
+        "xsrf",
         "credential",
-        "private",
+        "bearer",
+        "apikey",
+        "passcode",
+        "recovery",
+        "api_key",
+        "secret_key",
+        "signing_key",
+        "private_key",
+        "encryption_key",
+        "session_key",
+        "master_key",
+        "access_key",
+        "auth_key",
+        "session_id",
+        "session_token",
+        "reset_id",
+        "reset_token",
+        "reset_code",
+        "password_reset",
+        "otp_code",
+        "auth_code",
+        "verify_code",
+        "verification_code",
+        "pin_code",
+        "security_code",
+        "activation_code",
+        "invite_code",
+        "confirmation_code",
+        "cookie_id",
+    }
+)
+
+GENERIC_RANDOM_ACCUMULATORS: frozenset[str] = frozenset(
+    {
+        "key",
+        "code",
+        "id",
+        "val",
+        "value",
+        "result",
+        "res",
+        "out",
+        "output",
+        "buf",
+        "chars",
+        "digits",
     }
 )
 
@@ -94,6 +178,58 @@ TIMING_SENSITIVE_KEYWORDS: frozenset[str] = frozenset(
     }
 )
 
+TIMING_EXCLUSION_TOKENS: frozenset[str] = frozenset(
+    {
+        "type",
+        "alg",
+        "algorithm",
+        "kind",
+        "name",
+        "address",
+        "addr",
+        "version",
+        "ver",
+        "format",
+        "scheme",
+        "length",
+        "len",
+        "size",
+        "count",
+        "status",
+        "state",
+        "mode",
+    }
+)
+
+LEXER_CONTEXT_TOKENS: frozenset[str] = frozenset(
+    {
+        "parse",
+        "parser",
+        "lex",
+        "lexer",
+        "tokenize",
+        "tokenizer",
+        "scanner",
+        "ast",
+        "grammar",
+        "syntax",
+    }
+)
+
+HEADER_SECRET_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "signature",
+        "sig",
+        "hmac",
+        "authorization",
+        "api_key",
+        "apikey",
+        "token",
+        "secret",
+        "digest",
+    }
+)
+
 PBKDF2_MIN_ITERATIONS: dict[str, int] = {
     "sha1": 1_300_000,
     "sha-1": 1_300_000,
@@ -105,7 +241,50 @@ PBKDF2_MIN_ITERATIONS: dict[str, int] = {
 
 DEFAULT_PBKDF2_MIN_ITERATIONS = 600_000
 
-_TOKEN_SPLIT_RE = re.compile(r"[_\-\s]+|(?<=[a-z0-9])(?=[A-Z])")
+WEAK_ECC_CURVES: frozenset[str] = frozenset(
+    {
+        "p-192",
+        "p192",
+        "secp192r1",
+        "secp192k1",
+        "prime192v1",
+        "prime192v2",
+        "prime192v3",
+        "secp160r1",
+        "secp160r2",
+        "secp160k1",
+        "sect163k1",
+        "sect163r1",
+        "sect163r2",
+        "sect193r1",
+        "sect193r2",
+        "secp128r1",
+        "secp128r2",
+        "secp112r1",
+        "secp112r2",
+        "sect113r1",
+        "sect113r2",
+        "sect131r1",
+        "sect131r2",
+        "c2pnb163v1",
+        "c2tnb191v1",
+    }
+)
+
+_WEAK_ECC_PREFIXES: tuple[str, ...] = (
+    "secp160",
+    "sect163",
+    "secp192",
+    "prime192",
+    "secp112",
+    "secp128",
+    "sect113",
+    "sect131",
+)
+
+# Split snake_case, kebab-case, camelCase, and acronyms (e.g. HMACDigest -> HMAC, Digest)
+_TOKEN_SPLIT_RE = re.compile(r"[_\-\s]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_ENUM_ALL_CAPS_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,}$")
 
 
 class CodeAnalyzer(Protocol):
@@ -136,41 +315,116 @@ def read_source_file(path: Path) -> str:
 
 
 def tokenize_identifier(name: str) -> list[str]:
-    """Split a snake_case or camelCase identifier into lowercase word tokens."""
+    """Split a snake_case, camelCase, or acronym identifier into lowercase word tokens."""
     if not name:
         return []
     return [part.lower() for part in _TOKEN_SPLIT_RE.split(name) if part]
 
 
+def _has_contiguous_subsequence(tokens: Sequence[str], target: Sequence[str]) -> bool:
+    tlen = len(target)
+    if tlen == 0 or tlen > len(tokens):
+        return False
+    return any(tokens[i : i + tlen] == list(target) for i in range(len(tokens) - tlen + 1))
+
+
 def has_keyword_match(name: str | None, keywords: frozenset[str]) -> bool:
-    """Return True if an identifier contains any keyword token or exact compound match."""
+    """Return True if an identifier matches any keyword on exact token boundaries."""
     if not name:
         return False
     lowered = name.lower()
     if lowered in keywords:
         return True
     tokens = tokenize_identifier(name)
+    if not tokens:
+        return False
     for token in tokens:
         if token in keywords:
             return True
-    # Also support compound keywords like api_key when tokenized as ["api", "key"]
-    joined = "_".join(tokens)
-    return any("_" in keyword and keyword in joined for keyword in keywords)
+    for keyword in keywords:
+        if "_" in keyword:
+            parts = keyword.split("_")
+            if _has_contiguous_subsequence(tokens, parts):
+                return True
+    return False
+
+
+def is_password_identifier(name: str | None) -> bool:
+    """Return True if a single identifier refers to a password (not a reset token/hint)."""
+    if not name:
+        return False
+    tokens = tokenize_identifier(name)
+    if any(tok in PASSWORD_EXCLUSION_TOKENS for tok in tokens):
+        return False
+    return has_keyword_match(name, PASSWORD_CONTEXT_KEYWORDS)
 
 
 def is_password_context(names: Sequence[str | None]) -> bool:
-    """Return True if any identifier in context indicates password handling."""
-    return any(has_keyword_match(name, PASSWORD_CONTEXT_KEYWORDS) for name in names)
+    """Return True if any data-argument identifier indicates raw password material."""
+    return any(is_password_identifier(name) for name in names)
+
+
+def is_security_hash_context(names: Sequence[str | None]) -> bool:
+    """Return True if any identifier indicates a security-relevant hashing context."""
+    return any(has_keyword_match(name, SECURITY_HASH_KEYWORDS) for name in names)
 
 
 def is_security_random_context(names: Sequence[str | None]) -> bool:
-    """Return True if any identifier in context indicates security-sensitive randomness."""
+    """Return True if any identifier indicates security-sensitive randomness."""
     return any(has_keyword_match(name, SECURITY_RANDOM_KEYWORDS) for name in names)
 
 
-def is_timing_sensitive_identifier(name: str | None) -> bool:
-    """Return True if an identifier represents a secret, MAC, signature, or token."""
+def is_generic_random_target(name: str | None) -> bool:
+    """Return True if an assignment target is a generic name like `key` or `code`."""
+    if not name:
+        return False
+    return name.lower() in GENERIC_RANDOM_ACCUMULATORS
+
+
+def is_enum_constant_name(name: str | None) -> bool:
+    """Return True if an attribute name looks like an ALL_CAPS enum constant (e.g. SIGTERM)."""
+    if not name:
+        return False
+    return bool(_ENUM_ALL_CAPS_RE.match(name))
+
+
+def is_timing_sensitive_identifier(
+    name: str | None,
+    enclosing_func: str | None = None,
+) -> bool:
+    """Return True if an identifier represents a secret, MAC, signature, or auth token."""
+    if not name:
+        return False
+    tokens = tokenize_identifier(name)
+    if not tokens:
+        return False
+    if any(tok in TIMING_EXCLUSION_TOKENS for tok in tokens):
+        return False
+    # Suppress lexer/parser token comparisons (e.g. def parse(current_token, expected_token))
+    if "token" in tokens and enclosing_func:
+        func_tokens = tokenize_identifier(enclosing_func)
+        if any(tok in LEXER_CONTEXT_TOKENS for tok in func_tokens):
+            return False
+    if "current" in tokens and "token" in tokens:
+        return False
     return has_keyword_match(name, TIMING_SENSITIVE_KEYWORDS)
+
+
+def is_secret_header_name(header_name: str | None) -> bool:
+    """Return True if an HTTP header name carries a signature, HMAC, API key, or auth token."""
+    if not header_name:
+        return False
+    return has_keyword_match(header_name, HEADER_SECRET_KEYWORDS)
+
+
+def is_weak_ecc_curve(curve_name: str | None) -> bool:
+    """Return True if an elliptic curve provides fewer than 224 bits (e.g. P-192, secp160)."""
+    if not curve_name:
+        return False
+    normalized = curve_name.strip().lower().replace("_", "")
+    if normalized in WEAK_ECC_CURVES:
+        return True
+    return normalized.startswith(_WEAK_ECC_PREFIXES)
 
 
 def min_pbkdf2_iterations(digest_name: str | None) -> int:
@@ -182,9 +436,14 @@ def min_pbkdf2_iterations(digest_name: str | None) -> int:
 
 
 def is_pem_public_key(value: str) -> bool:
-    """Return True if a string literal looks like an embedded PEM public key/certificate."""
+    """Return True if a string literal looks like an embedded PEM public key or certificate."""
     upper = value.upper()
-    return "BEGIN PUBLIC KEY" in upper or "BEGIN CERTIFICATE" in upper
+    return (
+        "BEGIN PUBLIC KEY" in upper
+        or "BEGIN RSA PUBLIC KEY" in upper
+        or "BEGIN EC PUBLIC KEY" in upper
+        or "BEGIN CERTIFICATE" in upper
+    )
 
 
 def extract_snippet(

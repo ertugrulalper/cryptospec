@@ -29,7 +29,7 @@ def test_js_hashing_and_passwords_true_positives() -> None:
     findings = analyzer.analyze_file(VULN_DIR / "hashing_passwords.js")
 
     assert _summary_tuples(findings) == [
-        ("CS-JS-001", Severity.HIGH, PQCStatus.BROKEN, 7),
+        ("CS-JS-001", Severity.MEDIUM, PQCStatus.BROKEN, 7),
         ("CS-JS-001", Severity.HIGH, PQCStatus.BROKEN, 12),
         ("CS-JS-002", Severity.CRITICAL, PQCStatus.BROKEN, 17),
         ("CS-JS-003", Severity.HIGH, PQCStatus.BROKEN, 22),
@@ -80,8 +80,8 @@ def test_ts_jwt_misconfig_true_positives() -> None:
 
     assert _summary_tuples(findings) == [
         ("CS-JS-008", Severity.CRITICAL, PQCStatus.BROKEN, 9),
-        ("CS-JS-009", Severity.CRITICAL, PQCStatus.BROKEN, 14),
-        ("CS-JS-010", Severity.HIGH, PQCStatus.BROKEN, 19),
+        ("CS-JS-009", Severity.MEDIUM, PQCStatus.BROKEN, 14),
+        ("CS-JS-010", Severity.MEDIUM, PQCStatus.BROKEN, 19),
         ("CS-JS-011", Severity.CRITICAL, PQCStatus.BROKEN, 24),
         ("CS-JS-011", Severity.CRITICAL, PQCStatus.BROKEN, 29),
     ]
@@ -113,7 +113,7 @@ def test_ts_asymmetric_and_pqc_tracking() -> None:
     assert findings[0].algorithm == "RSA-1024"
     assert findings[1].algorithm == "DSA"
     assert findings[2].algorithm == "RSA-2048"
-    assert findings[3].algorithm == "ECDSA-prime256v1"
+    assert findings[3].algorithm == "ECC-prime256v1"
     assert findings[4].algorithm == "ECDH-prime256v1"
     assert "ML-KEM" in findings[2].remediation or "ML-DSA" in findings[2].remediation
 
@@ -137,7 +137,7 @@ def test_commonjs_require_and_tsx_supported() -> None:
     )
     cjs_findings = analyzer.analyze_source(cjs_source, "legacy.js")
     assert _summary_tuples(cjs_findings) == [
-        ("CS-JS-001", Severity.HIGH, PQCStatus.BROKEN, 2),
+        ("CS-JS-001", Severity.MEDIUM, PQCStatus.BROKEN, 2),
     ]
 
     tsx_source = (

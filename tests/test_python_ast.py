@@ -29,9 +29,9 @@ def test_python_hashing_and_passwords_true_positives() -> None:
     findings = analyzer.analyze_file(VULN_DIR / "hashing_passwords.py")
 
     assert _summary_tuples(findings) == [
-        ("CS-PY-001", Severity.HIGH, PQCStatus.BROKEN, 13),
+        ("CS-PY-001", Severity.MEDIUM, PQCStatus.BROKEN, 13),
         ("CS-PY-001", Severity.HIGH, PQCStatus.BROKEN, 18),
-        ("CS-PY-001", Severity.HIGH, PQCStatus.BROKEN, 23),
+        ("CS-PY-001", Severity.MEDIUM, PQCStatus.BROKEN, 23),
         ("CS-PY-002", Severity.CRITICAL, PQCStatus.BROKEN, 28),
         ("CS-PY-003", Severity.HIGH, PQCStatus.BROKEN, 33),
         ("CS-PY-003", Severity.HIGH, PQCStatus.BROKEN, 38),
@@ -84,7 +84,7 @@ def test_python_jwt_misconfig_true_positives() -> None:
     assert _summary_tuples(findings) == [
         ("CS-PY-008", Severity.CRITICAL, PQCStatus.BROKEN, 14),
         ("CS-PY-009", Severity.CRITICAL, PQCStatus.BROKEN, 19),
-        ("CS-PY-010", Severity.HIGH, PQCStatus.BROKEN, 28),
+        ("CS-PY-010", Severity.MEDIUM, PQCStatus.BROKEN, 28),
         ("CS-PY-011", Severity.CRITICAL, PQCStatus.BROKEN, 34),
         ("CS-PY-011", Severity.CRITICAL, PQCStatus.BROKEN, 39),
     ]
@@ -116,7 +116,7 @@ def test_python_asymmetric_and_pqc_tracking() -> None:
     assert findings[0].algorithm == "RSA-1024"
     assert findings[1].algorithm == "DSA"
     assert findings[2].algorithm == "RSA-2048"
-    assert findings[3].algorithm == "ECDSA-SECP256R1"
+    assert findings[3].algorithm == "ECC-SECP256R1"
     assert findings[4].algorithm == "ECDH"
     assert "ML-KEM" in findings[2].remediation or "ML-DSA" in findings[2].remediation
 

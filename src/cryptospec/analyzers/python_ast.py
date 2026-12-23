@@ -4,18 +4,27 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any
 
 from cryptospec.analyzers.base import (
+    OWASP_MIN_SCRYPT_N,
     extract_snippet,
+    is_enum_constant_name,
+    is_generic_random_target,
     is_password_context,
     is_pem_public_key,
+    is_secret_header_name,
+    is_security_hash_context,
     is_security_random_context,
     is_timing_sensitive_identifier,
+    is_weak_ecc_curve,
     min_pbkdf2_iterations,
     read_source_file,
+    tokenize_identifier,
 )
 from cryptospec.analyzers.rules import RuleKey, build_finding
 from cryptospec.models import (
+    Confidence,
     CryptoAsset,
     CryptoCategory,
     CryptoFinding,
@@ -24,6 +33,13 @@ from cryptospec.models import (
     PQCStatus,
     Severity,
 )
+
+
+class _ShadowedSentinel:
+    """Marks a local parameter or reassigned variable as no longer holding a static value."""
+
+
+_SHADOWED = _ShadowedSentinel()
 
 _WEAK_HASH_FUNCS: dict[str, str] = {
     "md4": "MD4",
@@ -70,19 +86,51 @@ _LEGACY_CIPHERS: dict[str, tuple[str, Severity]] = {
     "CAST5": ("CAST5", Severity.HIGH),
 }
 
-_IV_MODES: dict[str, tuple[str, Severity]] = {
-    "CBC": ("AES-CBC", Severity.HIGH),
-    "CFB": ("AES-CFB", Severity.HIGH),
-    "OFB": ("AES-OFB", Severity.HIGH),
-    "CTR": ("AES-CTR", Severity.HIGH),
-    "GCM": ("AES-GCM", Severity.CRITICAL),
+# mode -> (algorithm label, severity, is_nonce, is_aead)
+_IV_MODES: dict[str, tuple[str, Severity, bool, bool]] = {
+    "CBC": ("AES-CBC", Severity.HIGH, False, False),
+    "CFB": ("AES-CFB", Severity.CRITICAL, True, False),
+    "OFB": ("AES-OFB", Severity.CRITICAL, True, False),
+    "CTR": ("AES-CTR", Severity.CRITICAL, True, False),
+    "GCM": ("AES-GCM", Severity.CRITICAL, True, True),
 }
+
+_PYCRYPTO_NONCE_MODES: frozenset[str] = frozenset(
+    {"MODE_CTR", "MODE_OFB", "MODE_CFB", "MODE_GCM", "MODE_CCM", "MODE_EAX", "MODE_OCB"}
+)
+
+_PYCRYPTO_AEAD_MODES: frozenset[str] = frozenset(
+    {"MODE_GCM", "MODE_CCM", "MODE_EAX", "MODE_OCB"}
+)
 
 _AEAD_CLASSES: dict[str, str] = {
     "AESGCM": "AES-GCM",
     "AESCCM": "AES-CCM",
     "ChaCha20Poly1305": "ChaCha20-Poly1305",
 }
+
+_PASSWORD_KDF_PARENTS: frozenset[str] = frozenset(
+    {
+        "bcrypt.hashpw",
+        "bcrypt.checkpw",
+        "hashlib.scrypt",
+        "hashlib.pbkdf2_hmac",
+        "argon2.PasswordHasher.hash",
+        "PasswordHasher.hash",
+    }
+)
+
+_SHA1_SAFE_PARENTS: frozenset[str] = frozenset(
+    {
+        "OAEP",
+        "MGF1",
+        "PBKDF2HMAC",
+        "pbkdf2_hmac",
+        "HMAC",
+    }
+)
+
+_SHA1_SAFE_FUNC_TOKENS: frozenset[str] = frozenset({"totp", "hotp", "hibp", "pwned"})
 
 
 class _PythonCryptoVisitor(ast.NodeVisitor):
@@ -94,10 +142,55 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         self.findings: list[CryptoFinding] = []
         self.assets: list[CryptoAsset] = []
         self._imports: dict[str, str] = {}
-        self._const_values: dict[str, str | bytes | int] = {}
-        self._aead_vars: dict[str, str] = {}
+
+        # Lexical scope stacks (avoid copying full dicts on function entry)
+        self._const_scopes: list[dict[str, Any]] = [{}]
+        self._dict_scopes: list[dict[str, dict[str, Any] | _ShadowedSentinel]] = [{}]
+        self._aead_scopes: list[dict[str, str | _ShadowedSentinel]] = [{}]
+        self._hmac_scopes: list[set[str]] = [set()]
+
         self._func_stack: list[str] = []
         self._assign_stack: list[str] = []
+        self._call_stack: list[str] = []
+        self._in_return_depth: int = 0
+        self._seen_random_lines: set[int] = set()
+
+    # ------------------------------------------------------------------
+    # Lexical scope helpers
+    # ------------------------------------------------------------------
+    def _lookup_const(self, name: str) -> str | bytes | int | None:
+        for scope in reversed(self._const_scopes):
+            if name in scope:
+                val = scope[name]
+                if isinstance(val, _ShadowedSentinel):
+                    return None
+                if isinstance(val, (str, bytes, int)):
+                    return val
+                return None
+        return None
+
+    def _lookup_dict(self, name: str) -> dict[str, Any] | None:
+        for scope in reversed(self._dict_scopes):
+            if name in scope:
+                val = scope[name]
+                return None if isinstance(val, _ShadowedSentinel) else val
+        return None
+
+    def _lookup_aead(self, name: str) -> str | None:
+        for scope in reversed(self._aead_scopes):
+            if name in scope:
+                val = scope[name]
+                return None if isinstance(val, _ShadowedSentinel) else val
+        return None
+
+    def _is_hmac_var(self, name: str) -> bool:
+        return any(name in scope for scope in reversed(self._hmac_scopes))
+
+    def _shadow_name(self, name: str) -> None:
+        self._const_scopes[-1][name] = _SHADOWED
+        self._dict_scopes[-1][name] = _SHADOWED
+        self._aead_scopes[-1][name] = _SHADOWED
+        self._hmac_scopes[-1].discard(name)
 
     # ------------------------------------------------------------------
     # Scope and symbol tracking
@@ -126,19 +219,40 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         self._func_stack.append(node.name)
-        saved_consts = dict(self._const_values)
-        saved_aead = dict(self._aead_vars)
+        self._const_scopes.append({})
+        self._dict_scopes.append({})
+        self._aead_scopes.append({})
+        self._hmac_scopes.append(set())
+
+        # Shadow all function parameters so module-level constants cannot bleed in
+        param_names: list[str] = [
+            a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+        ]
+        if node.args.vararg is not None:
+            param_names.append(node.args.vararg.arg)
+        if node.args.kwarg is not None:
+            param_names.append(node.args.kwarg.arg)
+        for param in param_names:
+            self._shadow_name(param)
+
         try:
             self.generic_visit(node)
         finally:
             self._func_stack.pop()
-            self._const_values = saved_consts
-            self._aead_vars = saved_aead
+            self._const_scopes.pop()
+            self._dict_scopes.pop()
+            self._aead_scopes.pop()
+            self._hmac_scopes.pop()
+
+    def visit_Return(self, node: ast.Return) -> None:
+        self._in_return_depth += 1
+        try:
+            self.generic_visit(node)
+        finally:
+            self._in_return_depth -= 1
 
     def visit_Assign(self, node: ast.Assign) -> None:
-        target_names = [
-            target.id for target in node.targets if isinstance(target, ast.Name)
-        ]
+        target_names = [target.id for target in node.targets if isinstance(target, ast.Name)]
         self._record_assignment_value(target_names, node.value)
         self._assign_stack.extend(target_names)
         try:
@@ -158,20 +272,48 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
             for _ in target_names:
                 self._assign_stack.pop()
 
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        target_names = [node.target.id] if isinstance(node.target, ast.Name) else []
+        for name in target_names:
+            self._shadow_name(name)
+        self._assign_stack.extend(target_names)
+        try:
+            self.generic_visit(node)
+        finally:
+            for _ in target_names:
+                self._assign_stack.pop()
+
     def _record_assignment_value(self, target_names: list[str], value: ast.expr) -> None:
         if not target_names:
             return
+        # Clear prior bindings first so reassignment never keeps stale literals
+        for name in target_names:
+            self._shadow_name(name)
+
         literal = self._extract_static_value(value)
         if literal is not None:
             for name in target_names:
-                self._const_values[name] = literal
-        elif isinstance(value, ast.Call):
+                self._const_scopes[-1][name] = literal
+            return
+
+        dict_val = self._extract_static_dict(value)
+        if dict_val is not None:
+            for name in target_names:
+                self._dict_scopes[-1][name] = dict_val
+            return
+
+        if self._is_hmac_call_expr(value):
+            for name in target_names:
+                self._hmac_scopes[-1].add(name)
+            return
+
+        if isinstance(value, ast.Call):
             resolved = self._resolve_expr_name(value.func)
             if resolved:
                 leaf = resolved.rsplit(".", 1)[-1]
                 if leaf in _AEAD_CLASSES:
                     for name in target_names:
-                        self._aead_vars[name] = _AEAD_CLASSES[leaf]
+                        self._aead_scopes[-1][name] = _AEAD_CLASSES[leaf]
 
     # ------------------------------------------------------------------
     # AST resolution helpers
@@ -197,14 +339,23 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 return expr.value
             return None
         if isinstance(expr, ast.Name):
-            return self._const_values.get(expr.id)
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+            return self._lookup_const(expr.id)
+        if isinstance(expr, ast.BinOp):
             left = self._extract_static_value(expr.left)
             right = self._extract_static_value(expr.right)
-            if isinstance(left, (str, bytes)) and isinstance(right, int) and 0 < right <= 4096:
-                return left * right
-            if isinstance(right, (str, bytes)) and isinstance(left, int) and 0 < left <= 4096:
-                return right * left
+            if isinstance(expr.op, ast.Mult):
+                if isinstance(left, (str, bytes)) and isinstance(right, int) and 0 < right <= 4096:
+                    return left * right
+                if isinstance(right, (str, bytes)) and isinstance(left, int) and 0 < left <= 4096:
+                    return right * left
+            elif (
+                isinstance(expr.op, ast.Pow)
+                and isinstance(left, int)
+                and isinstance(right, int)
+                and 0 <= right <= 30
+                and 0 <= left <= 16
+            ):
+                return int(left**right)
         if isinstance(expr, ast.Call):
             resolved = self._resolve_expr_name(expr.func)
             if resolved == "bytes" and expr.args:
@@ -218,6 +369,26 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 if isinstance(base_val, str):
                     return base_val.encode("utf-8", errors="ignore")
         return None
+
+    def _extract_static_dict(self, expr: ast.expr) -> dict[str, Any] | None:
+        if isinstance(expr, ast.Name):
+            return self._lookup_dict(expr.id)
+        if not isinstance(expr, ast.Dict):
+            return None
+        result: dict[str, Any] = {}
+        for k, v in zip(expr.keys, expr.values, strict=False):
+            if k is None:
+                continue
+            key_str = self._extract_str_value(k)
+            if key_str is None:
+                continue
+            if isinstance(v, ast.Constant):
+                result[key_str] = v.value
+            else:
+                static_v = self._extract_static_value(v)
+                if static_v is not None:
+                    result[key_str] = static_v
+        return result
 
     def _extract_int_value(self, expr: ast.expr) -> int | None:
         val = self._extract_static_value(expr)
@@ -233,6 +404,9 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 return kw.value
         return None
 
+    def _has_kwargs_splat(self, call: ast.Call) -> bool:
+        return any(kw.arg is None for kw in call.keywords)
+
     def _collect_identifiers(self, expr: ast.AST) -> list[str]:
         names: list[str] = []
         for sub in ast.walk(expr):
@@ -242,12 +416,55 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 names.append(sub.attr)
         return names
 
-    def _current_context_names(self) -> list[str]:
-        names: list[str] = []
-        if self._func_stack:
-            names.append(self._func_stack[-1])
-        names.extend(self._assign_stack)
-        return names
+    def _is_hmac_call_expr(self, expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Call):
+            resolved = self._resolve_expr_name(expr.func)
+            if resolved in {"hmac.new", "hmac.digest"}:
+                return True
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"hexdigest", "digest"}:
+                return self._is_hmac_call_expr(expr.func.value)
+        return False
+
+    def _is_secret_header_expr(self, expr: ast.expr) -> bool:
+        # request.headers.get("X-Hub-Signature-256") or headers["X-Signature"]
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "get"
+            and expr.args
+        ):
+            recv = self._resolve_expr_name(expr.func.value) or ""
+            if "header" in recv.lower():
+                hdr = self._extract_str_value(expr.args[0])
+                if is_secret_header_name(hdr):
+                    return True
+        if isinstance(expr, ast.Subscript):
+            recv = self._resolve_expr_name(expr.value) or ""
+            if "header" in recv.lower():
+                hdr = self._extract_str_value(expr.slice)
+                if is_secret_header_name(hdr):
+                    return True
+        return False
+
+    def _extract_env_fallback_secret(self, expr: ast.expr) -> str | None:
+        # os.getenv("JWT_SECRET", "dev-secret") / os.environ.get("JWT_SECRET", "dev-secret")
+        if isinstance(expr, ast.Call):
+            resolved = self._resolve_expr_name(expr.func)
+            if resolved in {"os.getenv", "os.environ.get"}:
+                default_expr = (
+                    expr.args[1] if len(expr.args) >= 2 else self._extract_kwarg(expr, "default")
+                )
+                if default_expr is not None:
+                    val = self._extract_str_value(default_expr)
+                    if val and not is_pem_public_key(val):
+                        return val
+        # os.getenv("JWT_SECRET") or "dev-secret"
+        if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+            for value in expr.values[1:]:
+                val = self._extract_str_value(value)
+                if val and not is_pem_public_key(val):
+                    return val
+        return None
 
     def _make_location(self, node: ast.AST) -> Location:
         start_line = getattr(node, "lineno", None)
@@ -294,19 +511,47 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
             self._check_jwt(node, resolved)
             self._check_asymmetric_pqc(node, resolved)
         self._check_aead_encrypt(node)
-        self.generic_visit(node)
+
+        call_label = resolved or (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        self._call_stack.append(call_label)
+        try:
+            self.generic_visit(node)
+        finally:
+            self._call_stack.pop()
 
     # ---- Category 1: Weak Hashing & Password Storage ----
     def _is_used_for_security_false(self, call: ast.Call) -> bool:
         kw = self._extract_kwarg(call, "usedforsecurity")
         return isinstance(kw, ast.Constant) and kw.value is False
 
+    def _inside_password_kdf_call(self) -> bool:
+        for parent_call in self._call_stack:
+            if parent_call in _PASSWORD_KDF_PARENTS:
+                return True
+            leaf = parent_call.rsplit(".", 1)[-1].lower()
+            if leaf in {"hashpw", "checkpw", "scrypt"} or "argon2" in parent_call.lower():
+                return True
+        return False
+
+    def _is_sha1_safe_context(self) -> bool:
+        for parent_call in self._call_stack:
+            leaf = parent_call.rsplit(".", 1)[-1]
+            if leaf in _SHA1_SAFE_PARENTS or parent_call in {"hmac.new", "hmac.digest"}:
+                return True
+            if "pyotp" in parent_call.lower():
+                return True
+        if self._func_stack:
+            func_tokens = tokenize_identifier(self._func_stack[-1])
+            if any(tok in _SHA1_SAFE_FUNC_TOKENS for tok in func_tokens):
+                return True
+        return False
+
     def _check_hashing_and_kdf(self, node: ast.Call, resolved: str) -> None:
         if resolved.startswith("hashlib."):
             func_name = resolved.split(".", 1)[1].lower()
             if func_name in _WEAK_HASH_FUNCS:
                 if not self._is_used_for_security_false(node):
-                    self._emit_weak_hash(node, _WEAK_HASH_FUNCS[func_name])
+                    self._emit_weak_hash(node, _WEAK_HASH_FUNCS[func_name], node.args)
                 return
 
             if func_name == "new" and node.args:
@@ -316,7 +561,7 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 if algo_arg:
                     lowered = algo_arg.strip().lower()
                     if lowered in _WEAK_HASH_FUNCS:
-                        self._emit_weak_hash(node, _WEAK_HASH_FUNCS[lowered])
+                        self._emit_weak_hash(node, _WEAK_HASH_FUNCS[lowered], node.args[1:])
                     elif lowered in _FAST_HASH_CANONICAL:
                         self._check_fast_hash(node, lowered, node.args[1:], resolved)
                 return
@@ -330,12 +575,7 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 return
 
             if func_name == "scrypt":
-                self._add_asset(
-                    node=node,
-                    algorithm="scrypt",
-                    category=CryptoCategory.KDF,
-                    primitive="hashlib.scrypt",
-                )
+                self._check_scrypt_asset(node)
                 return
 
         if resolved in {"argon2.PasswordHasher", "PasswordHasher"}:
@@ -367,7 +607,7 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
             "cryptography.hazmat.primitives.hashes.SHA1",
         }:
             algo = "MD5" if resolved.endswith(".MD5") else "SHA-1"
-            self._emit_weak_hash(node, algo)
+            self._emit_weak_hash(node, algo, [])
             return
 
         if resolved in {
@@ -376,19 +616,53 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
             "Crypto.Hash.SHA.new",
         }:
             algo = "MD5" if "MD5" in resolved else "SHA-1"
-            self._emit_weak_hash(node, algo)
+            self._emit_weak_hash(node, algo, node.args)
             return
 
         if resolved.endswith(".PBKDF2HMAC") or resolved == "PBKDF2HMAC":
             self._check_cryptography_pbkdf2(node)
 
-    def _emit_weak_hash(self, node: ast.Call, algo: str) -> None:
+    def _check_scrypt_asset(self, node: ast.Call) -> None:
+        n_expr = self._extract_kwarg(node, "n")
+        n_val = self._extract_int_value(n_expr) if n_expr is not None else None
+        if n_val is not None and n_val < OWASP_MIN_SCRYPT_N:
+            return
+        self._add_asset(
+            node=node,
+            algorithm="scrypt",
+            category=CryptoCategory.KDF,
+            primitive="hashlib.scrypt",
+        )
+
+    def _emit_weak_hash(self, node: ast.Call, algo: str, data_args: list[ast.expr]) -> None:
+        # Suppress SHA-1 in collision-irrelevant contexts (OAEP/MGF1, HMAC, PBKDF2, TOTP/HIBP)
+        if algo == "SHA-1" and self._is_sha1_safe_context():
+            return
+
+        arg_names: list[str] = []
+        for arg in data_args:
+            arg_names.extend(self._collect_identifiers(arg))
+
+        context_names = [
+            *arg_names,
+            *(self._func_stack[-1:] if self._func_stack else []),
+            *self._assign_stack[-1:],
+        ]
+
+        if is_password_context(arg_names):
+            severity = Severity.CRITICAL
+        elif algo == "SHA-1" or is_security_hash_context(context_names):
+            severity = Severity.HIGH
+        else:
+            severity = Severity.MEDIUM
+
         self.findings.append(
             build_finding(
                 RuleKey.WEAK_HASH,
                 language="py",
                 location=self._make_location(node),
                 algorithm=algo,
+                severity=severity,
             )
         )
 
@@ -399,11 +673,13 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         data_args: list[ast.expr],
         primitive: str,
     ) -> None:
-        context_names = self._current_context_names()
+        arg_names: list[str] = []
         for arg in data_args:
-            context_names.extend(self._collect_identifiers(arg))
+            arg_names.extend(self._collect_identifiers(arg))
 
-        if is_password_context(context_names):
+        # Require password-like identifier in the DATA argument (not function name alone)
+        # and suppress legitimate pre-hashing passed into bcrypt/argon2/scrypt.
+        if is_password_context(arg_names) and not self._inside_password_kdf_call():
             self.findings.append(
                 build_finding(
                     RuleKey.PASSWORD_FAST_HASH,
@@ -512,23 +788,45 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
             self._emit_ecb_mode(node)
             return
 
+        # PyCryptodome AES.new(key, mode, iv_or_nonce, ...) with positional or keyword args
         if leaf == "new" and len(parts) >= 2 and parts[-2] == "AES":
-            if len(node.args) >= 2:
-                mode_name = self._resolve_expr_name(node.args[1])
-                if mode_name and mode_name.endswith("MODE_ECB"):
-                    self._emit_ecb_mode(node)
+            mode_expr = node.args[1] if len(node.args) >= 2 else self._extract_kwarg(node, "mode")
+            mode_leaf: str | None = None
+            if mode_expr is not None:
+                mode_name = self._resolve_expr_name(mode_expr)
+                if mode_name:
+                    mode_leaf = mode_name.rsplit(".", 1)[-1]
+                    if mode_leaf == "MODE_ECB":
+                        self._emit_ecb_mode(node)
+                        return
+
+            iv_candidates: list[tuple[str, ast.expr]] = []
+            if len(node.args) >= 3:
+                iv_candidates.append(("positional", node.args[2]))
             for kw_name in ("iv", "IV", "nonce"):
                 kw_val = self._extract_kwarg(node, kw_name)
-                if kw_val is not None and isinstance(
-                    self._extract_static_value(kw_val), (bytes, str)
-                ):
-                    is_nonce = kw_name == "nonce"
+                if kw_val is not None:
+                    iv_candidates.append((kw_name, kw_val))
+
+            for param_kind, expr in iv_candidates:
+                if isinstance(self._extract_static_value(expr), (bytes, str)):
+                    is_nonce = param_kind == "nonce" or (
+                        mode_leaf in _PYCRYPTO_NONCE_MODES if mode_leaf else False
+                    )
+                    is_aead = mode_leaf in _PYCRYPTO_AEAD_MODES if mode_leaf else False
+                    mode_suffix = (
+                        mode_leaf.removeprefix("MODE_")
+                        if mode_leaf and mode_leaf.startswith("MODE_")
+                        else ("GCM" if is_nonce else "CBC")
+                    )
                     self._emit_static_iv(
                         node,
-                        algorithm="AES-GCM" if is_nonce else "AES",
+                        algorithm=f"AES-{mode_suffix}",
                         severity=Severity.CRITICAL if is_nonce else Severity.HIGH,
                         is_nonce=is_nonce,
+                        is_aead=is_aead,
                     )
+                    break
             return
 
         if leaf in _IV_MODES and ("modes" in resolved or "ciphers" in resolved):
@@ -543,12 +841,13 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
             if iv_expr is not None and isinstance(
                 self._extract_static_value(iv_expr), (bytes, str)
             ):
-                algo_label, severity = _IV_MODES[leaf]
+                algo_label, severity, is_nonce, is_aead = _IV_MODES[leaf]
                 self._emit_static_iv(
                     node,
                     algorithm=algo_label,
                     severity=severity,
-                    is_nonce=(leaf in {"GCM", "CTR"}),
+                    is_nonce=is_nonce,
+                    is_aead=is_aead,
                 )
 
     def _check_aead_encrypt(self, node: ast.Call) -> None:
@@ -559,7 +858,7 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         primitive = "AEAD.encrypt"
         receiver = node.func.value
         if isinstance(receiver, ast.Name):
-            aead_algo = self._aead_vars.get(receiver.id)
+            aead_algo = self._lookup_aead(receiver.id)
             if aead_algo:
                 primitive = f"{aead_algo}.encrypt"
         elif isinstance(receiver, ast.Call):
@@ -582,6 +881,7 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 algorithm=aead_algo,
                 severity=Severity.CRITICAL,
                 is_nonce=True,
+                is_aead=True,
             )
         else:
             self._add_asset(
@@ -619,14 +919,23 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         algorithm: str,
         severity: Severity,
         is_nonce: bool,
+        is_aead: bool = False,
     ) -> None:
         kind = "Nonce" if is_nonce else "IV"
-        detail = (
-            " and in AEAD modes like AES-GCM catastrophically leaks the authentication "
-            "key and XOR of plaintexts."
-            if is_nonce
-            else ", exposing identical plaintext prefixes and enabling chosen-plaintext attacks."
-        )
+        if is_aead:
+            detail = (
+                " and in AEAD modes like AES-GCM catastrophically leaks the authentication "
+                "key and XOR of plaintexts."
+            )
+        elif is_nonce:
+            detail = (
+                " and in stream/counter modes (CTR/OFB/CFB) causes catastrophic keystream "
+                "reuse (two-time pad), allowing plaintext recovery."
+            )
+        else:
+            detail = (
+                ", exposing identical plaintext prefixes and enabling chosen-plaintext attacks."
+            )
         self.findings.append(
             build_finding(
                 RuleKey.STATIC_IV_NONCE,
@@ -634,6 +943,7 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 location=self._make_location(node),
                 algorithm=algorithm,
                 severity=severity,
+                cwe_id="CWE-323" if is_nonce else "CWE-329",
                 context={
                     "kind": kind,
                     "kind_lower": kind.lower(),
@@ -649,8 +959,32 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         func_name = resolved.split(".", 1)[1]
         if func_name not in _RANDOM_PRNG_FUNCS:
             return
-        if not is_security_random_context(self._current_context_names()):
+
+        # Narrow context: only check immediate assignment target or return value
+        confidence: Confidence | None = None
+        if self._assign_stack:
+            target = self._assign_stack[-1]
+            if is_security_random_context([target]):
+                confidence = Confidence.HIGH
+            elif (
+                is_generic_random_target(target)
+                and self._func_stack
+                and is_security_random_context([self._func_stack[-1]])
+            ):
+                confidence = Confidence.MEDIUM
+        elif (
+            self._in_return_depth > 0
+            and self._func_stack
+            and is_security_random_context([self._func_stack[-1]])
+        ):
+            confidence = Confidence.HIGH
+
+        if confidence is None:
             return
+
+        if node.lineno in self._seen_random_lines:
+            return
+        self._seen_random_lines.add(node.lineno)
 
         self.findings.append(
             build_finding(
@@ -658,6 +992,7 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 language="py",
                 location=self._make_location(node),
                 algorithm=f"random.{func_name}",
+                confidence=confidence,
                 context={
                     "prng_reason": (
                         "Python's `random` module uses the Mersenne Twister PRNG, which is "
@@ -670,9 +1005,9 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
 
     # ---- Category 4: JWT Misconfigurations ----
     def _check_jwt(self, node: ast.Call, resolved: str) -> None:
-        if resolved == "jwt.encode":
+        if resolved in {"jwt.encode", "jose.jwt.encode"}:
             self._check_jwt_encode(node)
-        elif resolved == "jwt.decode":
+        elif resolved in {"jwt.decode", "jose.jwt.decode"}:
             self._check_jwt_decode(node)
 
     def _check_jwt_encode(self, node: ast.Call) -> None:
@@ -695,15 +1030,10 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
             verify_disabled = True
 
         options_kw = self._extract_kwarg(node, "options")
-        if isinstance(options_kw, ast.Dict):
-            for k, v in zip(options_kw.keys, options_kw.values, strict=False):
-                if (
-                    k is not None
-                    and self._extract_str_value(k) == "verify_signature"
-                    and isinstance(v, ast.Constant)
-                    and v.value is False
-                ):
-                    verify_disabled = True
+        if options_kw is not None:
+            opts_dict = self._extract_static_dict(options_kw)
+            if opts_dict is not None and opts_dict.get("verify_signature") is False:
+                verify_disabled = True
 
         if verify_disabled:
             self.findings.append(
@@ -712,7 +1042,15 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                     language="py",
                     location=self._make_location(node),
                     algorithm="JWT",
-                    context={"unverified_title": "JWT Signature Verification Disabled"},
+                    severity=Severity.CRITICAL,
+                    context={
+                        "unverified_title": "JWT Signature Verification Disabled",
+                        "unverified_why_weak": (
+                            "Disabling JWT signature verification allows attackers to forge "
+                            "arbitrary claims (such as admin roles or user IDs) without "
+                            "possessing the signing key."
+                        ),
+                    },
                 )
             )
             return
@@ -722,14 +1060,15 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
             algs_expr = node.args[2]
 
         if algs_expr is None:
-            self.findings.append(
-                build_finding(
-                    RuleKey.JWT_MISSING_ALGORITHMS,
-                    language="py",
-                    location=self._make_location(node),
-                    algorithm="JWT",
+            if not self._has_kwargs_splat(node):
+                self.findings.append(
+                    build_finding(
+                        RuleKey.JWT_MISSING_ALGORITHMS,
+                        language="py",
+                        location=self._make_location(node),
+                        algorithm="JWT",
+                    )
                 )
-            )
         elif self._contains_alg_none(algs_expr):
             self._emit_jwt_alg_none(node)
 
@@ -758,6 +1097,27 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
     def _check_jwt_hardcoded_secret(self, node: ast.Call, key_expr: ast.expr | None) -> None:
         if key_expr is None:
             return
+
+        fallback = self._extract_env_fallback_secret(key_expr)
+        if fallback is not None:
+            self.findings.append(
+                build_finding(
+                    RuleKey.JWT_HARDCODED_SECRET,
+                    language="py",
+                    location=self._make_location(node),
+                    algorithm="JWT-HMAC",
+                    context={
+                        "secret_title": "Hardcoded Fallback JWT Signing Secret",
+                        "secret_why_weak": (
+                            "Providing a hardcoded fallback for an environment variable lets "
+                            "misconfigured deployments silently sign and accept tokens with a "
+                            "publicly known key."
+                        ),
+                    },
+                )
+            )
+            return
+
         val = self._extract_static_value(key_expr)
         if not isinstance(val, (str, bytes)):
             return
@@ -771,6 +1131,14 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 language="py",
                 location=self._make_location(node),
                 algorithm="JWT-HMAC",
+                context={
+                    "secret_title": "Hardcoded JWT Signing Secret",
+                    "secret_why_weak": (
+                        "Hardcoding a JWT signing secret in source code exposes the key to "
+                        "anyone with repository access and typically uses low-entropy secrets "
+                        "vulnerable to offline forging."
+                    ),
+                },
             )
         )
 
@@ -829,11 +1197,23 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 resolved_curve = self._resolve_expr_name(node.args[0].func)
                 if resolved_curve:
                     curve_name = resolved_curve.rsplit(".", 1)[-1]
-            algo_label = f"ECDSA-{curve_name}" if curve_name else "ECDSA"
+            if is_weak_ecc_curve(curve_name):
+                self.findings.append(
+                    build_finding(
+                        RuleKey.WEAK_ECC_CURVE,
+                        language="py",
+                        location=self._make_location(node),
+                        algorithm=f"ECC-{curve_name}",
+                    )
+                )
+                return
+            algo_label = f"ECC-{curve_name}" if curve_name else "ECC"
             self._emit_quantum_vulnerable(
                 node=node,
                 algorithm=algo_label,
-                pqc_alternative="NIST ML-DSA (FIPS 204) or hybrid ECDSA+ML-DSA signatures",
+                pqc_alternative=(
+                    "NIST ML-DSA (FIPS 204) for signatures or ML-KEM (FIPS 203) for key exchange"
+                ),
             )
             return
 
@@ -888,15 +1268,14 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
 
     def _is_non_secret_operand(self, expr: ast.expr) -> bool:
         if isinstance(expr, ast.Constant):
-            if expr.value is None or isinstance(expr.value, (bool, int, float)):
-                return True
-            if isinstance(expr.value, (str, bytes)) and len(expr.value) == 0:
-                return True
+            # Comparisons against literals (None, bool, numbers, or fixed strings like "Bearer")
+            # are not secret-to-secret timing-attack vectors.
+            return True
         if isinstance(expr, ast.Call):
             resolved = self._resolve_expr_name(expr.func)
             if resolved == "len":
                 return True
-        return False
+        return isinstance(expr, ast.Attribute) and is_enum_constant_name(expr.attr)
 
     def _extract_primary_identifier(self, expr: ast.expr) -> str | None:
         if isinstance(expr, ast.Name):
@@ -904,6 +1283,11 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         if isinstance(expr, ast.Attribute):
             return expr.attr
         return None
+
+    def _is_hmac_operand(self, expr: ast.expr) -> bool:
+        if self._is_hmac_call_expr(expr):
+            return True
+        return isinstance(expr, ast.Name) and self._is_hmac_var(expr.id)
 
     def _check_timing_comparison(
         self,
@@ -914,12 +1298,19 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         if self._is_non_secret_operand(left) or self._is_non_secret_operand(right):
             return
 
+        enclosing_func = self._func_stack[-1] if self._func_stack else None
         left_name = self._extract_primary_identifier(left)
         right_name = self._extract_primary_identifier(right)
-        if not (
-            is_timing_sensitive_identifier(left_name)
-            or is_timing_sensitive_identifier(right_name)
-        ):
+
+        is_sensitive = (
+            self._is_hmac_operand(left)
+            or self._is_hmac_operand(right)
+            or self._is_secret_header_expr(left)
+            or self._is_secret_header_expr(right)
+            or is_timing_sensitive_identifier(left_name, enclosing_func)
+            or is_timing_sensitive_identifier(right_name, enclosing_func)
+        )
+        if not is_sensitive:
             return
 
         self.findings.append(
@@ -943,7 +1334,6 @@ class PythonASTAnalyzer:
         file_path: str = "<memory>",
     ) -> FileAnalysisResult:
         """Parse and analyze Python source code, surfacing parse and recursion errors."""
-        # Strip leading UTF-8 BOM if analyze_source_detailed was called directly with raw text
         clean_source = source.lstrip("\ufeff")
         try:
             tree = ast.parse(clean_source, filename=file_path)

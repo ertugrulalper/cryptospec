@@ -8,9 +8,14 @@ export function computeFileChecksum(fileBuffer) {
 }
 
 export function hashUserPasswordScrypt(password) {
-  // Safe: Memory-hard scrypt with random 16-byte salt.
+  // Safe: Memory-hard scrypt meeting OWASP minimum (N=2**17, r=8, p=1) with random salt.
   const salt = crypto.randomBytes(16);
-  const derived = crypto.scryptSync(password, salt, 64);
+  const derived = crypto.scryptSync(password, salt, 64, {
+    N: 131_072,
+    r: 8,
+    p: 1,
+    maxmem: 200 * 1024 * 1024,
+  });
   return { salt: salt.toString("hex"), hash: derived.toString("hex") };
 }
 

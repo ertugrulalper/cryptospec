@@ -62,6 +62,7 @@ class RuleKey(StrEnum):
     PASSWORD_FAST_HASH = "PASSWORD_FAST_HASH"
     WEAK_PBKDF2 = "WEAK_PBKDF2"
     LEGACY_CIPHER = "LEGACY_CIPHER"
+    DEPRECATED_CREATE_CIPHER = "DEPRECATED_CREATE_CIPHER"
     ECB_MODE = "ECB_MODE"
     STATIC_IV_NONCE = "STATIC_IV_NONCE"
     INSECURE_PRNG = "INSECURE_PRNG"
@@ -72,6 +73,7 @@ class RuleKey(StrEnum):
     TIMING_COMPARISON = "TIMING_COMPARISON"
     WEAK_RSA_KEY = "WEAK_RSA_KEY"
     DEPRECATED_DSA = "DEPRECATED_DSA"
+    WEAK_ECC_CURVE = "WEAK_ECC_CURVE"
     QUANTUM_VULNERABLE_ASYMMETRIC = "QUANTUM_VULNERABLE_ASYMMETRIC"
 
 
@@ -100,7 +102,7 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
         py_rule_id="CS-PY-001",
         js_rule_id="CS-JS-001",
         category=CryptoCategory.HASH,
-        default_severity=Severity.HIGH,
+        default_severity=Severity.MEDIUM,
         pqc_status=PQCStatus.BROKEN,
         cwe_id="CWE-328",
         title_template="Weak Cryptographic Hash ({algorithm})",
@@ -110,12 +112,12 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
         ),
         remediation_py=(
             "Use SHA-256 or BLAKE2b for integrity digests, HMAC-SHA256 for message "
-            "authentication, and Argon2id (or scrypt) for password hashing."
+            "authentication, and Argon2id (or scrypt with N>=2^17) for password hashing."
         ),
         remediation_js=(
             "Use SHA-256 (`crypto.createHash('sha256')`) for integrity digests, "
-            "HMAC-SHA256 for message authentication, and Argon2id or `crypto.scryptSync` "
-            "for password hashing."
+            "HMAC-SHA256 for message authentication, and Argon2id or `crypto.scrypt` "
+            "(N>=2^17) for password hashing."
         ),
         ai_fix_prompt_py=(
             "Replace the weak hash primitive in {file_path} (line {line}) with "
@@ -136,27 +138,28 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
         default_severity=Severity.CRITICAL,
         pqc_status=PQCStatus.BROKEN,
         cwe_id="CWE-916",
-        title_template="Unsalted Fast Hash ({algorithm}) Used for Password Storage",
+        title_template="Fast Hash ({algorithm}) Used for Password Storage",
         why_weak_template=(
             "Fast general-purpose hashes like {algorithm} can be brute-forced at billions of "
-            "guesses per second on GPUs and lack per-user salting and memory hardness."
+            "guesses per second on GPUs and lack memory-hard work factors for password storage."
         ),
         remediation_py=(
             "Use Argon2id (e.g. `argon2-cffi`'s `PasswordHasher`) or `hashlib.scrypt` "
-            "with a unique 16-byte `os.urandom(16)` salt per password."
+            "(N>=2^17, r=8, p=1) with a unique 16-byte `os.urandom(16)` salt per password."
         ),
         remediation_js=(
-            "Use Argon2id (e.g. `argon2` package) or Node's built-in `crypto.scrypt` / "
-            "`crypto.scryptSync` with a unique 16-byte `crypto.randomBytes(16)` salt."
+            "Use Argon2id (e.g. `argon2` package) or Node's `crypto.scrypt` "
+            "(N>=2^17, r=8, p=1) with a unique 16-byte `crypto.randomBytes(16)` salt."
         ),
         ai_fix_prompt_py=(
             "Replace the fast password hash in {file_path} (line {line}) with Argon2id "
-            "(`argon2.PasswordHasher`) or `hashlib.scrypt` using a unique random salt "
-            "from `os.urandom(16)`."
+            "(`argon2.PasswordHasher`) or `hashlib.scrypt` (N>=2^17, r=8, p=1) using a "
+            "unique random salt from `os.urandom(16)`."
         ),
         ai_fix_prompt_js=(
             "Replace the fast password hash in {file_path} (line {line}) with Argon2id "
-            "or `crypto.scrypt` using a unique random salt from `crypto.randomBytes(16)`."
+            "or `crypto.scrypt` (N>=2^17, r=8, p=1) using a unique random salt from "
+            "`crypto.randomBytes(16)`."
         ),
     ),
     RuleKey.WEAK_PBKDF2: RuleSpec(
@@ -174,11 +177,11 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
         ),
         remediation_py=(
             "Increase PBKDF2 iterations to at least {required} (or migrate to Argon2id "
-            "or scrypt for memory-hard password hashing)."
+            "or scrypt with N>=2^17 for memory-hard password hashing)."
         ),
         remediation_js=(
             "Increase PBKDF2 iterations to at least {required}, or migrate to Argon2id "
-            "or `crypto.scrypt` for memory-hard password hashing."
+            "or `crypto.scrypt` (N>=2^17) for memory-hard password hashing."
         ),
         ai_fix_prompt_py=(
             "Update PBKDF2 in {file_path} (line {line}) to migrate to Argon2id or "
@@ -220,6 +223,39 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
             "Replace the legacy symmetric cipher in {file_path} (line {line}) with "
             "`crypto.createCipheriv('aes-256-gcm', key, crypto.randomBytes(12))` and "
             "store the nonce and auth tag alongside the ciphertext."
+        ),
+    ),
+    RuleKey.DEPRECATED_CREATE_CIPHER: RuleSpec(
+        key=RuleKey.DEPRECATED_CREATE_CIPHER,
+        py_rule_id="CS-PY-004",
+        js_rule_id="CS-JS-004",
+        category=CryptoCategory.CIPHER,
+        default_severity=Severity.HIGH,
+        pqc_status=PQCStatus.BROKEN,
+        cwe_id="CWE-327",
+        title_template="Deprecated `crypto.createCipher` Without Explicit IV ({algorithm})",
+        why_weak_template=(
+            "Node's deprecated `crypto.createCipher()` derives keys and IVs via unsalted "
+            "MD5 (`EVP_BytesToKey`) with no explicit random IV, causing deterministic "
+            "ciphertext reuse and weak key derivation."
+        ),
+        remediation_py=(
+            "Use authenticated encryption (`AESGCM` or `ChaCha20Poly1305`) with a strong key "
+            "and a fresh random nonce."
+        ),
+        remediation_js=(
+            "Replace `crypto.createCipher()` with `crypto.createCipheriv('aes-256-gcm', "
+            "key, crypto.randomBytes(12))` using a key derived via `crypto.scrypt` or a "
+            "256-bit secret key."
+        ),
+        ai_fix_prompt_py=(
+            "Replace legacy key-derived encryption in {file_path} (line {line}) with "
+            "`AESGCM` using a strong 256-bit key and fresh `os.urandom(12)` nonce."
+        ),
+        ai_fix_prompt_js=(
+            "Replace deprecated `crypto.createCipher` in {file_path} (line {line}) with "
+            "`crypto.createCipheriv('aes-256-gcm', key, crypto.randomBytes(12))` and "
+            "derive keys from passwords using `crypto.scrypt` with a random salt."
         ),
     ),
     RuleKey.ECB_MODE: RuleSpec(
@@ -293,7 +329,7 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
         category=CryptoCategory.PRNG,
         default_severity=Severity.HIGH,
         pqc_status=PQCStatus.BROKEN,
-        cwe_id="CWE-330",
+        cwe_id="CWE-338",
         title_template="Insecure PRNG ({algorithm}) Used in Security Context",
         why_weak_template="{prng_reason}",
         remediation_py=(
@@ -325,8 +361,8 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
         cwe_id="CWE-347",
         title_template="Unsigned JWT (`alg: none`)",
         why_weak_template=(
-            "Using `alg: none` produces or accepts unsigned JWTs that attackers can freely "
-            "modify to forge identities and escalate privileges."
+            "Using `alg: none` or `UnsecuredJWT` produces or accepts unsigned JWTs that "
+            "attackers can freely modify to forge identities and escalate privileges."
         ),
         remediation_py=(
             "Sign and verify JWTs with a strong cryptographic algorithm such as `HS256` "
@@ -342,8 +378,8 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
             "variable, or asymmetric `RS256`/`EdDSA`)."
         ),
         ai_fix_prompt_js=(
-            "Replace `algorithm: 'none'` in {file_path} (line {line}) with `HS256` "
-            "(using a strong key from `process.env`) or `RS256`/`EdDSA`."
+            "Replace unsigned JWT handling in {file_path} (line {line}) with signed JWTs "
+            "using `HS256` (with a strong key from `process.env`) or `RS256`/`EdDSA`."
         ),
     ),
     RuleKey.JWT_UNVERIFIED: RuleSpec(
@@ -355,17 +391,15 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
         pqc_status=PQCStatus.BROKEN,
         cwe_id="CWE-347",
         title_template="{unverified_title}",
-        why_weak_template=(
-            "Skipping JWT signature verification allows attackers to forge arbitrary claims "
-            "(such as admin roles or user IDs) without possessing the signing key."
-        ),
+        why_weak_template="{unverified_why_weak}",
         remediation_py=(
             "Enable signature verification (`verify_signature: True`, the default) and "
             "pass an explicit `algorithms=[...]` allowlist to `jwt.decode`."
         ),
         remediation_js=(
-            "Use `jwt.verify(token, key, {{ algorithms: ['HS256'] }})` (or your expected "
-            "asymmetric algorithm) to enforce signature verification."
+            "Ensure `jwt.verify(token, key, {{ algorithms: ['HS256'] }})` (or your expected "
+            "asymmetric algorithm) gates authentication/authorization before trusting "
+            "decoded claims."
         ),
         ai_fix_prompt_py=(
             "Fix `jwt.decode` in {file_path} (line {line}) by removing "
@@ -373,8 +407,9 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
             "specifying an explicit `algorithms` allowlist such as `algorithms=['HS256']`."
         ),
         ai_fix_prompt_js=(
-            "Replace `jwt.decode` in {file_path} (line {line}) with "
-            "`jwt.verify(token, signingKey, {{ algorithms: ['HS256'] }})` (or `RS256`)."
+            "Verify that `jwt.decode` in {file_path} (line {line}) is not used for "
+            "trust decisions; replace with `jwt.verify(token, signingKey, "
+            "{{ algorithms: ['HS256'] }})` (or `RS256`) before authorizing requests."
         ),
     ),
     RuleKey.JWT_MISSING_ALGORITHMS: RuleSpec(
@@ -382,13 +417,13 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
         py_rule_id="CS-PY-010",
         js_rule_id="CS-JS-010",
         category=CryptoCategory.JWT,
-        default_severity=Severity.HIGH,
+        default_severity=Severity.MEDIUM,
         pqc_status=PQCStatus.BROKEN,
         cwe_id="CWE-347",
         title_template="JWT Verification Missing Explicit Algorithms Allowlist",
         why_weak_template=(
-            "Omitting an explicit `algorithms` allowlist exposes JWT verification to "
-            "algorithm confusion attacks (e.g., switching RS256 to HS256 or none)."
+            "Omitting an explicit `algorithms` allowlist weakens defense-in-depth against "
+            "algorithm confusion attacks across JWT library versions and key types."
         ),
         remediation_py=(
             "Always pass an explicit `algorithms=[...]` allowlist matching the expected "
@@ -396,15 +431,15 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
         ),
         remediation_js=(
             "Pass an explicit `{{ algorithms: ['HS256'] }}` (or `['RS256']` / `['EdDSA']`) "
-            "option object to `jwt.verify()`."
+            "option object to `jwt.verify()` / `jwtVerify()`."
         ),
         ai_fix_prompt_py=(
             "Add an explicit `algorithms` allowlist to `jwt.decode` in {file_path} "
             "(line {line}), e.g. `algorithms=['RS256']`."
         ),
         ai_fix_prompt_js=(
-            "Add an explicit `algorithms` allowlist option to `jwt.verify` in {file_path} "
-            "(line {line}), e.g. `{{ algorithms: ['RS256'] }}`."
+            "Add an explicit `algorithms` allowlist option to JWT verification in "
+            "{file_path} (line {line}), e.g. `{{ algorithms: ['RS256'] }}`."
         ),
     ),
     RuleKey.JWT_HARDCODED_SECRET: RuleSpec(
@@ -414,27 +449,26 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
         category=CryptoCategory.JWT,
         default_severity=Severity.CRITICAL,
         pqc_status=PQCStatus.BROKEN,
-        cwe_id="CWE-798",
-        title_template="Hardcoded JWT Signing Secret",
-        why_weak_template=(
-            "Hardcoding a JWT signing secret in source code exposes the key to anyone with "
-            "repository access and typically uses low-entropy secrets vulnerable to forging."
-        ),
+        cwe_id="CWE-321",
+        title_template="{secret_title}",
+        why_weak_template="{secret_why_weak}",
         remediation_py=(
             "Load a high-entropy signing key (>= 256 bits) from a secrets manager or "
-            "environment variable (e.g., `os.environ['JWT_SIGNING_KEY']`)."
+            "required environment variable (e.g., `os.environ['JWT_SIGNING_KEY']`) with no "
+            "hardcoded fallback."
         ),
         remediation_js=(
             "Load a high-entropy signing key (>= 256 bits) from `process.env` or a secrets "
-            "manager and reject startup if the secret is missing."
+            "manager with no hardcoded fallback, and fail fast if unset."
         ),
         ai_fix_prompt_py=(
-            "Remove the hardcoded JWT secret in {file_path} (line {line}) and load a "
-            "high-entropy key from `os.environ` or your secrets manager."
+            "Remove the hardcoded JWT secret or fallback in {file_path} (line {line}) and "
+            "load a required high-entropy key from `os.environ` or your secrets manager."
         ),
         ai_fix_prompt_js=(
-            "Remove the hardcoded JWT secret in {file_path} (line {line}) and load a "
-            "high-entropy key from `process.env.JWT_SIGNING_KEY` or a secrets manager."
+            "Remove the hardcoded JWT secret or fallback in {file_path} (line {line}) and "
+            "load a required high-entropy key from `process.env.JWT_SIGNING_KEY` or a "
+            "secrets manager."
         ),
     ),
     RuleKey.TIMING_COMPARISON: RuleSpec(
@@ -485,11 +519,11 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
         ),
         remediation_py=(
             "Use at least RSA-2048 (prefer RSA-3072+ or Ed25519/ECDSA P-256) today, "
-            "and plan migration to NIST PQC standards (ML-KEM / ML-DSA)."
+            "and plan migration to NIST PQC standards (ML-KEM / ML-DSA) per NIST IR 8547."
         ),
         remediation_js=(
             "Use at least `modulusLength: 2048` (prefer 3072+ or Ed25519/ECDSA P-256) "
-            "today, and plan migration to NIST PQC standards (ML-KEM / ML-DSA)."
+            "today, and plan migration to NIST PQC standards (ML-KEM / ML-DSA) per NIST IR 8547."
         ),
         ai_fix_prompt_py=(
             "Increase the RSA `key_size` in {file_path} (line {line}) to at least 2048 "
@@ -531,6 +565,36 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
             "ECDSA (`prime256v1`), noting future migration to NIST ML-DSA."
         ),
     ),
+    RuleKey.WEAK_ECC_CURVE: RuleSpec(
+        key=RuleKey.WEAK_ECC_CURVE,
+        py_rule_id="CS-PY-013",
+        js_rule_id="CS-JS-013",
+        category=CryptoCategory.ASYMMETRIC,
+        default_severity=Severity.HIGH,
+        pqc_status=PQCStatus.BROKEN,
+        cwe_id="CWE-326",
+        title_template="Weak Elliptic Curve ({algorithm})",
+        why_weak_template=(
+            "{algorithm} provides less than 112 bits of classical security and is disallowed "
+            "under NIST SP 800-57 / SP 800-186 baselines."
+        ),
+        remediation_py=(
+            "Use at least P-256 (`SECP256R1`), P-384 (`SECP384R1`), or Ed25519/X25519 "
+            "classically, and plan migration to NIST ML-DSA / ML-KEM per NIST IR 8547."
+        ),
+        remediation_js=(
+            "Use at least `prime256v1` (P-256), `secp384r1` (P-384), or `ed25519`/`x25519` "
+            "classically, and plan migration to NIST ML-DSA / ML-KEM per NIST IR 8547."
+        ),
+        ai_fix_prompt_py=(
+            "Replace the weak elliptic curve in {file_path} (line {line}) with "
+            "`ec.SECP256R1()` / `ec.SECP384R1()` or Ed25519/X25519."
+        ),
+        ai_fix_prompt_js=(
+            "Replace the weak elliptic curve in {file_path} (line {line}) with "
+            "`prime256v1` (P-256), `secp384r1` (P-384), or `ed25519`/`x25519`."
+        ),
+    ),
     RuleKey.QUANTUM_VULNERABLE_ASYMMETRIC: RuleSpec(
         key=RuleKey.QUANTUM_VULNERABLE_ASYMMETRIC,
         py_rule_id="CS-PY-014",
@@ -544,25 +608,28 @@ RULE_REGISTRY: dict[RuleKey, RuleSpec] = {
             "{algorithm} is classically secure today, but public-key algorithms based on "
             "integer factorization or discrete logarithms are vulnerable to Shor's algorithm "
             "on future cryptographically relevant quantum computers (harvest-now, "
-            "decrypt-later)."
+            "decrypt-later). Under NIST IR 8547, classical RSA-2048 and ECC are targeted "
+            "for deprecation in 2030 and disallowance in 2035."
         ),
         remediation_py=(
             "Track this asset in your CBOM and plan crypto-agile migration toward "
-            "{pqc_alternative}."
+            "{pqc_alternative} (NIST IR 8547: deprecated 2030, disallowed 2035)."
         ),
         remediation_js=(
             "Track this asset in your CBOM and plan crypto-agile migration toward "
-            "{pqc_alternative}."
+            "{pqc_alternative} (NIST IR 8547: deprecated 2030, disallowed 2035)."
         ),
         ai_fix_prompt_py=(
             "Document the quantum-vulnerable asymmetric primitive in {file_path} "
-            "(line {line}) for PQC migration planning and design a crypto-agile "
-            "abstraction to adopt {pqc_alternative}."
+            "(line {line}) for PQC migration planning (NIST IR 8547: deprecated 2030, "
+            "disallowed 2035) and design a crypto-agile abstraction to adopt "
+            "{pqc_alternative}."
         ),
         ai_fix_prompt_js=(
             "Document the quantum-vulnerable asymmetric primitive in {file_path} "
-            "(line {line}) for PQC migration planning and design a crypto-agile "
-            "abstraction to adopt {pqc_alternative}."
+            "(line {line}) for PQC migration planning (NIST IR 8547: deprecated 2030, "
+            "disallowed 2035) and design a crypto-agile abstraction to adopt "
+            "{pqc_alternative}."
         ),
     ),
 }
@@ -592,7 +659,6 @@ def build_finding(
     safe_path = sanitize_prompt_path(location.file_path)
     line_str = str(location.start_line) if location.start_line is not None else "?"
 
-    # Format variables for display fields (all sanitized against control chars/length)
     display_vars: dict[str, str] = {
         "algorithm": safe_algorithm,
         "file_path": safe_path,
@@ -600,9 +666,8 @@ def build_finding(
     }
     if context:
         for k, v in context.items():
-            display_vars[k] = sanitize_display_text(v, max_length=240)
+            display_vars[k] = sanitize_display_text(v, max_length=320)
 
-    # Prompt variables strictly avoid raw untrusted source strings
     prompt_vars: dict[str, str] = {
         **display_vars,
         "algorithm": safe_prompt_label(safe_algorithm),

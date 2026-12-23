@@ -17,9 +17,17 @@ def compute_content_digest(payload: bytes) -> str:
 
 
 def hash_user_password_scrypt(password: str) -> tuple[bytes, bytes]:
-    """Safe: Memory-hard scrypt with random 16-byte salt."""
+    """Safe: Memory-hard scrypt meeting OWASP minimum (N=2**17, r=8, p=1) with random salt."""
     salt = os.urandom(16)
-    derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    derived = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=2**17,
+        r=8,
+        p=1,
+        maxmem=200 * 1024 * 1024,
+        dklen=32,
+    )
     return salt, derived
 
 
