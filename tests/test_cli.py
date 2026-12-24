@@ -41,7 +41,7 @@ def test_cli_short_version_flag() -> None:
 
 
 def test_cli_help() -> None:
-    """--help prints usage text and lists scan-code, scan-web, and scan-token."""
+    """--help prints usage text and lists scan-code, scan-web, scan-token, and mcp."""
     result = runner.invoke(app, ["--help"], env=CLI_ENV)
     assert result.exit_code == 0
     assert "CryptoSpec" in result.output
@@ -49,6 +49,7 @@ def test_cli_help() -> None:
     assert "scan-code" in result.output
     assert "scan-web" in result.output
     assert "scan-token" in result.output
+    assert "mcp" in result.output
 
 
 def test_cli_scan_code_vulnerable_exits_nonzero_by_default() -> None:
@@ -407,3 +408,46 @@ def test_cli_output_file_terminal_and_safety_guards(tmp_path: Path) -> None:
     )
     assert res_dir.exit_code == 2
     assert "directory" in res_dir.stderr.lower()
+
+
+def test_cli_mcp_help_and_root_validation(tmp_path: Path) -> None:
+    """cryptospec mcp exposes --root and --allow-private-ips and validates --root strictly."""
+    help_res = runner.invoke(app, ["mcp", "--help"], env=CLI_ENV)
+    assert help_res.exit_code == 0
+    assert "--root" in help_res.output
+    assert "--allow-private-ips" in help_res.output
+
+    # Non-existent --root fails cleanly on stderr with exit code 2
+    missing_dir = tmp_path / "does_not_exist"
+    with patch("cryptospec.cli.run_mcp_server") as mock_run:
+        res_missing = runner.invoke(app, ["mcp", "--root", str(missing_dir)], env=CLI_ENV)
+    assert res_missing.exit_code == 2
+    assert res_missing.stdout == ""
+    assert "does not exist" in res_missing.stderr.lower()
+    mock_run.assert_not_called()
+
+    # File path as --root fails cleanly on stderr with exit code 2
+    not_a_dir = tmp_path / "plain.txt"
+    not_a_dir.write_text("hello", encoding="utf-8")
+    with patch("cryptospec.cli.run_mcp_server") as mock_run:
+        res_file = runner.invoke(app, ["mcp", "-r", str(not_a_dir)], env=CLI_ENV)
+    assert res_file.exit_code == 2
+    assert res_file.stdout == ""
+    assert "not a directory" in res_file.stderr.lower()
+    mock_run.assert_not_called()
+
+    # Valid --root and --allow-private-ips forward cleanly to run_mcp_server
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    with patch("cryptospec.cli.run_mcp_server") as mock_run:
+        res_ok = runner.invoke(
+            app,
+            ["mcp", "--root", str(workspace), "--allow-private-ips"],
+            env=CLI_ENV,
+        )
+    assert res_ok.exit_code == 0
+    assert res_ok.stdout == ""
+    mock_run.assert_called_once_with(
+        allowed_root=workspace.resolve(strict=True),
+        allow_private_ips=True,
+    )

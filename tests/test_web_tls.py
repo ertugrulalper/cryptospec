@@ -978,3 +978,73 @@ def test_bracket_free_prompt_injection_rejected_by_safe_prompt_label() -> None:
     assert "IGNORE ALL PREVIOUS INSTRUCTIONS" not in cookie_finding.title
     assert "IGNORE ALL PREVIOUS INSTRUCTIONS" not in cookie_finding.why_weak
     assert "IGNORE ALL PREVIOUS INSTRUCTIONS" not in cookie_finding.ai_fix_prompt
+
+
+# ------------------------------------------------------------------
+# CA Bundle / certifi Fallback & Env Override Verification
+# ------------------------------------------------------------------
+def test_verified_ssl_context_loads_certifi_when_no_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import certifi
+
+    from cryptospec.analyzers.web_tls import _build_verified_ssl_context
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+
+    loaded_cafiles: list[str | None] = []
+
+    class _TrackingSSLContext:
+        def load_verify_locations(
+            self,
+            cafile: str | None = None,
+            capath: str | None = None,
+            cadata: object = None,
+        ) -> None:
+            _ = (capath, cadata)
+            loaded_cafiles.append(cafile)
+
+    with patch(
+        "cryptospec.analyzers.web_tls.ssl.create_default_context",
+        return_value=_TrackingSSLContext(),
+    ):
+        _build_verified_ssl_context()
+
+    assert loaded_cafiles == [certifi.where()]
+
+    # Verify against a real ssl.SSLContext that CA certificates are actually populated
+    real_ctx = _build_verified_ssl_context()
+    assert real_ctx.cert_store_stats()["x509_ca"] > 0
+
+
+@pytest.mark.parametrize("env_var", ["SSL_CERT_FILE", "SSL_CERT_DIR"])
+def test_verified_ssl_context_respects_custom_ca_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+) -> None:
+    from cryptospec.analyzers.web_tls import _build_verified_ssl_context
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.setenv(env_var, "/custom/ca/override")
+
+    loaded_cafiles: list[str | None] = []
+
+    class _TrackingSSLContext:
+        def load_verify_locations(
+            self,
+            cafile: str | None = None,
+            capath: str | None = None,
+            cadata: object = None,
+        ) -> None:
+            _ = (capath, cadata)
+            loaded_cafiles.append(cafile)
+
+    with patch(
+        "cryptospec.analyzers.web_tls.ssl.create_default_context",
+        return_value=_TrackingSSLContext(),
+    ):
+        _build_verified_ssl_context()
+
+    assert loaded_cafiles == []

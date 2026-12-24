@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+import os
 import re
 import socket
 import ssl
@@ -10,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urljoin, urlparse
 
+import certifi
 import httpx
 from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -216,6 +219,119 @@ def _is_protocol_version_error(exc: ssl.SSLError) -> bool:
     return any(marker in reason or marker in msg for marker in markers)
 
 
+class SSRFBlockedError(ValueError):
+    """Raised when a target host resolves to a non-public/internal IP address."""
+
+
+def _classify_ip_address(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> str | None:
+    """Return a human-readable reason if an IP is non-public/blocked, or None if public."""
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            mapped_reason = _classify_ip_address(addr.ipv4_mapped)
+            if mapped_reason is not None:
+                return f"IPv4-mapped {mapped_reason}"
+        if addr.sixtofour is not None:
+            stf_reason = _classify_ip_address(addr.sixtofour)
+            if stf_reason is not None:
+                return f"6to4 {stf_reason}"
+        if addr.teredo is not None:
+            for teredo_ip in addr.teredo:
+                teredo_reason = _classify_ip_address(teredo_ip)
+                if teredo_reason is not None:
+                    return f"Teredo {teredo_reason}"
+
+    if addr.is_loopback:
+        return "loopback address"
+    if addr.is_link_local:
+        return "link-local / cloud metadata address"
+    if addr.is_multicast:
+        return "multicast address"
+    if addr.is_unspecified:
+        return "unspecified address"
+    if addr.is_reserved:
+        return "reserved address"
+    if addr.is_private:
+        return "private/internal network address"
+    if not addr.is_global:
+        return "non-global / shared network address"
+    return None
+
+
+def _parse_ip_literal(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse an IPv4/IPv6 literal (stripping optional IPv6 scope ID), or return None."""
+    cleaned = raw_host.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+
+
+def validate_public_host(host: str, port: int) -> list[str]:
+    """Resolve host and verify every IP address is globally routable (SSRF protection)."""
+    safe_host = sanitize_display_text(host, max_length=120) or "<host>"
+    normalized = host.strip().rstrip(".").lower()
+    if normalized == "localhost" or normalized.endswith(".localhost"):
+        raise SSRFBlockedError(
+            f"Blocked target host '{safe_host}': loopback hostname is disallowed when "
+            "private IPs are blocked."
+        )
+
+    literal_ip = _parse_ip_literal(host)
+    if literal_ip is not None:
+        reason = _classify_ip_address(literal_ip)
+        if reason is not None:
+            raise SSRFBlockedError(
+                f"Blocked target '{safe_host}': {reason} ({literal_ip}) is disallowed "
+                "when private IPs are blocked."
+            )
+        return [str(literal_ip)]
+
+    addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    validated_ips: list[str] = []
+    seen: set[str] = set()
+    for _family, _socktype, _proto, _canonname, sockaddr in addr_infos:
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0])
+        parsed_ip = _parse_ip_literal(raw_ip)
+        if parsed_ip is None:
+            raise SSRFBlockedError(
+                f"Blocked target host '{safe_host}': resolved to unparseable address."
+            )
+        reason = _classify_ip_address(parsed_ip)
+        if reason is not None:
+            raise SSRFBlockedError(
+                f"Blocked target host '{safe_host}': resolves to {reason} ({parsed_ip}), "
+                "which is disallowed when private IPs are blocked."
+            )
+        ip_str = str(parsed_ip)
+        if ip_str not in seen:
+            seen.add(ip_str)
+            validated_ips.append(ip_str)
+
+    if not validated_ips:
+        raise socket.gaierror(f"No IP addresses resolved for {safe_host}")
+    return validated_ips
+
+
+def _build_verified_ssl_context() -> ssl.SSLContext:
+    """Build a verified TLS client context using certifi unless CA env overrides are set."""
+    context = ssl.create_default_context()
+    has_custom_ca_env = bool(
+        (os.environ.get("SSL_CERT_FILE") or "").strip()
+        or (os.environ.get("SSL_CERT_DIR") or "").strip()
+    )
+    if not has_custom_ca_env and hasattr(context, "load_verify_locations"):
+        context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
 def _perform_tls_handshake(
     host: str,
     port: int,
@@ -223,10 +339,11 @@ def _perform_tls_handshake(
     timeout: float,
     verify: bool,
     allow_legacy_protocol: bool = False,
+    connect_host: str | None = None,
 ) -> tuple[str | None, str | None, int | None, bytes | None]:
     """Perform a single passive TLS handshake and extract protocol, cipher, and leaf cert DER."""
     if verify:
-        context = ssl.create_default_context()
+        context = _build_verified_ssl_context()
     else:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
@@ -237,8 +354,9 @@ def _perform_tls_handshake(
             warnings.simplefilter("ignore", DeprecationWarning)
             context.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
 
+    dial_host = connect_host or host
     with (
-        socket.create_connection((host, port), timeout=timeout) as sock,
+        socket.create_connection((dial_host, port), timeout=timeout) as sock,
         context.wrap_socket(sock, server_hostname=host) as ssock,
     ):
         protocol_version = ssock.version()
@@ -253,6 +371,8 @@ def probe_tls_endpoint(
     host: str,
     port: int,
     timeout: float = DEFAULT_WEB_TIMEOUT,
+    *,
+    connect_host: str | None = None,
 ) -> TLSHandshakeResult:
     """Passively handshake with a TLS endpoint, falling back only to read metadata passively."""
     try:
@@ -261,6 +381,7 @@ def probe_tls_endpoint(
             port,
             timeout=timeout,
             verify=True,
+            connect_host=connect_host,
         )
         return TLSHandshakeResult(
             protocol_version=proto,
@@ -282,6 +403,7 @@ def probe_tls_endpoint(
                 port,
                 timeout=timeout,
                 verify=False,
+                connect_host=connect_host,
             )
             return TLSHandshakeResult(
                 protocol_version=proto,
@@ -302,6 +424,7 @@ def probe_tls_endpoint(
                     timeout=timeout,
                     verify=True,
                     allow_legacy_protocol=True,
+                    connect_host=connect_host,
                 )
                 return TLSHandshakeResult(
                     protocol_version=proto,
@@ -324,6 +447,7 @@ def probe_tls_endpoint(
                             timeout=timeout,
                             verify=False,
                             allow_legacy_protocol=True,
+                            connect_host=connect_host,
                         )
                         return TLSHandshakeResult(
                             protocol_version=proto,
@@ -788,6 +912,7 @@ def _fetch_and_inspect_http(
     timeout: float,
     max_redirects: int,
     http_verify_tls: bool,
+    allow_private_ips: bool,
     report: ScanReport,
     metadata: TLSMetadata,
 ) -> None:
@@ -843,6 +968,22 @@ def _fetch_and_inspect_http(
 
             next_target = _build_safe_target(next_scheme, next_host, next_port)
 
+            if not allow_private_ips:
+                try:
+                    validate_public_host(next_host, next_port)
+                except SSRFBlockedError as exc:
+                    msg = f"Redirect blocked by SSRF policy: {exc}"
+                    report.errors.append(msg)
+                    metadata.redirect_note = f"Blocked redirect to private/internal {next_target}"
+                    break
+                except socket.gaierror as exc:
+                    report.errors.append(
+                        f"DNS resolution failed for redirect target {next_target}: "
+                        f"{sanitize_display_text(str(exc), max_length=160)}"
+                    )
+                    metadata.redirect_note = f"Stopped at unresolvable redirect to {next_target}"
+                    break
+
             if current_scheme == "https" and next_scheme == "http":
                 report.findings.append(
                     build_finding(
@@ -897,6 +1038,7 @@ def analyze_web_tls(
     timeout: float = DEFAULT_WEB_TIMEOUT,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     now: datetime | None = None,
+    allow_private_ips: bool = True,
 ) -> ScanReport:
     """Passively audit a web endpoint's TLS protocol, ciphers, X.509 cert, and HTTP headers."""
     safe_input_label = _redact_url_for_display(url)
@@ -922,6 +1064,21 @@ def analyze_web_tls(
     else:
         current_time = now.astimezone(UTC)
 
+    validated_connect_host: str | None = None
+    if not allow_private_ips:
+        try:
+            validated_ips = validate_public_host(host, port)
+            validated_connect_host = validated_ips[0]
+        except SSRFBlockedError as exc:
+            report.errors.append(str(exc))
+            return report
+        except socket.gaierror as exc:
+            report.errors.append(
+                f"DNS resolution failed for {target}: "
+                f"{sanitize_display_text(str(exc), max_length=160)}"
+            )
+            return report
+
     http_verify_tls = True
     tls_reachable = True
 
@@ -936,7 +1093,12 @@ def analyze_web_tls(
         )
     else:
         try:
-            tls_result = probe_tls_endpoint(host, port, timeout=timeout)
+            tls_result = probe_tls_endpoint(
+                host,
+                port,
+                timeout=timeout,
+                connect_host=validated_connect_host,
+            )
         except socket.gaierror as exc:
             tls_reachable = False
             report.errors.append(
@@ -1065,6 +1227,7 @@ def analyze_web_tls(
                 timeout=timeout,
                 max_redirects=max_redirects,
                 http_verify_tls=http_verify_tls,
+                allow_private_ips=allow_private_ips,
                 report=report,
                 metadata=metadata,
             )

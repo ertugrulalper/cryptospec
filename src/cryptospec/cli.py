@@ -23,6 +23,7 @@ from cryptospec.analyzers import (
     analyze_web_tls,
     scan_code_path,
 )
+from cryptospec.mcp_server import run_mcp_server
 from cryptospec.models import ScanReport
 from cryptospec.reporters import (
     render_cbom_json,
@@ -303,3 +304,48 @@ def scan_token(
     _emit_report(report, output_format=output_format, output=output)
     if not no_fail and report.has_actionable_findings():
         raise typer.Exit(code=1)
+
+
+@app.command("mcp")
+def mcp_command(
+    root: Annotated[
+        Path | None,
+        typer.Option(
+            "--root",
+            "-r",
+            help=(
+                "Optional workspace directory boundary restricting audit_path and "
+                "generate_cbom to files inside this directory."
+            ),
+        ),
+    ] = None,
+    allow_private_ips: Annotated[
+        bool,
+        typer.Option(
+            "--allow-private-ips",
+            help=(
+                "Allow audit_web_tls to connect to loopback, private, link-local, "
+                "and internal IP addresses (blocked by default for SSRF protection)."
+            ),
+        ),
+    ] = False,
+) -> None:
+    """Run the CryptoSpec MCP server over stdio for AI coding agents."""
+    resolved_root: Path | None = None
+    if root is not None:
+        if not root.exists():
+            typer.echo(f"Error: --root path does not exist: {root}", err=True)
+            raise typer.Exit(code=2)
+        if not root.is_dir():
+            typer.echo(f"Error: --root path is not a directory: {root}", err=True)
+            raise typer.Exit(code=2)
+        try:
+            resolved_root = root.resolve(strict=True)
+        except OSError as exc:
+            typer.echo(f"Error: Unable to resolve --root path {root}: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+
+    run_mcp_server(
+        allowed_root=resolved_root,
+        allow_private_ips=allow_private_ips,
+    )
