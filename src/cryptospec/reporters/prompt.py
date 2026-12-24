@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from cryptospec.analyzers.rules import sanitize_display_text
 from cryptospec.models import CryptoAsset, CryptoFinding, PQCStatus, ScanReport, Severity
 from cryptospec.reporters._sanitize import (
     sanitize_location_target,
@@ -257,8 +256,9 @@ def render_fix_prompt(report: ScanReport) -> str:
         lines.extend(["## Scan Warnings", ""])
         for err in report.errors:
             safe_err = sanitize_markdown_inline(
-                sanitize_display_text(err, max_length=240),
+                err,
                 max_length=240,
+                preserve_code_spans=False,
             )
             lines.append(f"- {safe_err}")
         lines.append("")

@@ -11,6 +11,13 @@ from cryptospec.models import Location, ScanReport
 _EMBEDDED_URL_RE = re.compile(r"(?i)\bhttps?://[^\s'\"<>]+")
 _MASKED_TOKEN_RE = re.compile(r"^(?:<redacted>|[^\s]{4}\.\.\.[^\s]{4})$")
 _BACKTICK_RUN_RE = re.compile(r"`+")
+_INLINE_CODE_SPAN_RE = re.compile(r"(`[^`]+`)")
+_MD_SPECIAL_RE = re.compile(r"([<>\[\]])")
+
+
+def _escape_md_specials(text: str) -> str:
+    """Escape raw HTML/Markdown angle and square brackets outside code spans."""
+    return _MD_SPECIAL_RE.sub(r"\\\1", text)
 
 
 def redact_url(raw_url: str, *, max_length: int = 160) -> str:
@@ -84,12 +91,25 @@ def sanitize_location_target(location: Location, scan_type: str) -> str:
     return "<unknown>"
 
 
-def sanitize_markdown_inline(value: str, *, max_length: int = 400) -> str:
-    """Sanitize untrusted text for single-line Markdown without control chars or fence breaks."""
+def sanitize_markdown_inline(
+    value: str,
+    *,
+    max_length: int = 400,
+    preserve_code_spans: bool = True,
+) -> str:
+    """Sanitize untrusted text for single-line Markdown without control chars or injections."""
     cleaned = redact_embedded_urls(value, max_length=max_length)
+    if not preserve_code_spans:
+        cleaned = cleaned.replace("`", "'")
+        return _escape_md_specials(cleaned)
     # Neutralize triple+ backticks so untrusted text cannot open or close fenced code blocks
     cleaned = _BACKTICK_RUN_RE.sub(lambda m: "'" if len(m.group(0)) >= 3 else m.group(0), cleaned)
-    return cleaned
+    parts = _INLINE_CODE_SPAN_RE.split(cleaned)
+    escaped_parts = [
+        part if (idx % 2 == 1) else _escape_md_specials(part)
+        for idx, part in enumerate(parts)
+    ]
+    return "".join(escaped_parts)
 
 
 def sanitize_markdown_code(value: str, *, max_length: int = 160) -> str:

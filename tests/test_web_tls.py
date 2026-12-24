@@ -271,11 +271,12 @@ def test_hardened_https_tls13_endpoint_has_no_actionable_findings() -> None:
     assert pqc_finding.cwe_id is None
     assert "NIST IR 8547" in pqc_finding.why_weak
 
-    # TLS 1.3 and modern AEAD cipher inventoried as SAFE
-    safe_algs = {asset.algorithm for asset in report.assets}
-    assert "TLS 1.3" in safe_algs
-    assert "TLS_AES_256_GCM_SHA384" in safe_algs
-    assert all(asset.pqc_status == PQCStatus.SAFE for asset in report.assets)
+    # Classical TLS 1.3 is QUANTUM_VULNERABLE (HNDL), while 256-bit AEAD stays SAFE
+    assets_by_alg = {asset.algorithm: asset for asset in report.assets}
+    assert "TLS 1.3" in assets_by_alg
+    assert assets_by_alg["TLS 1.3"].pqc_status == PQCStatus.QUANTUM_VULNERABLE
+    assert "TLS_AES_256_GCM_SHA384" in assets_by_alg
+    assert assets_by_alg["TLS_AES_256_GCM_SHA384"].pqc_status == PQCStatus.SAFE
 
     assert report.tls_metadata is not None
     assert report.tls_metadata.protocol_version == "TLSv1.3"
@@ -363,8 +364,11 @@ def test_non_pfs_static_rsa_cipher_flagged_high() -> None:
     assert pfs_findings[0].cwe_id == "CWE-327"
     assert report.tls_metadata is not None
     assert report.tls_metadata.has_pfs is False
-    # Non-PFS cipher must NOT be inventoried as SAFE AEAD
-    assert report.assets == []
+    # Non-PFS cipher must NOT be inventoried as SAFE AEAD (only classical TLS 1.2 protocol asset)
+    assert all(a.algorithm != "AES256-GCM-SHA384" for a in report.assets)
+    assert len(report.assets) == 1
+    assert report.assets[0].algorithm == "TLS 1.2"
+    assert report.assets[0].pqc_status == PQCStatus.QUANTUM_VULNERABLE
 
 
 # ------------------------------------------------------------------
@@ -1048,3 +1052,113 @@ def test_verified_ssl_context_respects_custom_ca_env_override(
         _build_verified_ssl_context()
 
     assert loaded_cafiles == []
+
+
+# ------------------------------------------------------------------
+# HTTP IP Pinning, Proxy Isolation (trust_env=False) & Odd Hostnames
+# ------------------------------------------------------------------
+def test_http_ip_pinning_and_trust_env_false_on_initial_and_redirect() -> None:
+    """When allow_private_ips=False, httpx disables env proxies and pins every hop to its IP."""
+    cert_der = _generate_test_cert_der(key_type="ec_p256")
+    captured_requests: list[httpx.Request] = []
+    captured_trust_env: list[bool] = []
+    dns_calls = 0
+
+    def _dns_side_effect(host: str, port: int, **kwargs: Any) -> list[tuple[Any, ...]]:
+        nonlocal dns_calls
+        _ = kwargs
+        assert host == "pinned.test"
+        dns_calls += 1
+        ip = "93.184.216.34" if dns_calls == 1 else "93.184.216.35"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port))]
+
+    def _transport_handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        if len(captured_requests) == 1:
+            return httpx.Response(
+                302,
+                headers={"Location": "/final"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            headers={"Strict-Transport-Security": "max-age=31536000"},
+            request=request,
+        )
+
+    real_httpx_client = httpx.Client
+
+    def _client_with_mock_transport(**kwargs: Any) -> httpx.Client:
+        captured_trust_env.append(bool(kwargs.get("trust_env", True)))
+        kwargs["transport"] = httpx.MockTransport(_transport_handler)
+        return real_httpx_client(**kwargs)
+
+    with (
+        patch("cryptospec.analyzers.web_tls.socket.getaddrinfo", side_effect=_dns_side_effect),
+        _mock_network(cert_der=cert_der),
+        patch("cryptospec.analyzers.web_tls.httpx.Client", side_effect=_client_with_mock_transport),
+    ):
+        report = analyze_web_tls(
+            "https://pinned.test/start",
+            now=FIXED_NOW,
+            allow_private_ips=False,
+        )
+
+    assert report.errors == []
+    assert captured_trust_env == [False]
+    assert len(captured_requests) == 2
+
+    # Hop 1 pinned directly to first validated IP with Host header + SNI extension
+    req1 = captured_requests[0]
+    assert str(req1.url) == "https://93.184.216.34/start"
+    assert req1.headers["host"] == "pinned.test"
+    assert req1.extensions.get("sni_hostname") == "pinned.test"
+
+    # Hop 2 (redirect) re-validated and pinned to second validated IP with Host header + SNI
+    req2 = captured_requests[1]
+    assert str(req2.url) == "https://93.184.216.35/final"
+    assert req2.headers["host"] == "pinned.test"
+    assert req2.extensions.get("sni_hostname") == "pinned.test"
+
+
+@pytest.mark.parametrize("allow_private", [False, True])
+@pytest.mark.parametrize(
+    "odd_url",
+    [
+        f"https://{'a' * 70}.example/",
+        f"http://{'a' * 70}.example/",
+        "https://exa_mple..test/",
+        "http://①②⑦.0.0.1/",
+    ],
+)
+def test_odd_hostnames_produce_structured_errors_without_crashing(
+    odd_url: str,
+    allow_private: bool,
+) -> None:
+    """Malformed, overlong, or invalid IDN hostnames never raise uncaught exceptions."""
+    report = analyze_web_tls(
+        odd_url,
+        timeout=1.0,
+        now=FIXED_NOW,
+        allow_private_ips=allow_private,
+    )
+    assert report.scan_type == "web"
+    assert len(report.errors) >= 1
+
+
+def test_tls12_and_tls13_protocol_assets_are_quantum_vulnerable_while_aead_is_safe() -> None:
+    """Classical TLS 1.2/1.3 handshakes are QUANTUM_VULNERABLE assets; 256-bit AEAD stays SAFE."""
+    cert_der = _generate_test_cert_der(key_type="ed25519")
+    with _mock_network(
+        protocol="TLSv1.2",
+        cipher_name="ECDHE-ECDSA-CHACHA20-POLY1305",
+        cipher_bits=256,
+        cert_der=cert_der,
+        http_headers=[("Strict-Transport-Security", "max-age=31536000")],
+    ):
+        report = analyze_web_tls("https://tls12.test", now=FIXED_NOW)
+
+    assert report.has_actionable_findings() is False
+    by_alg = {a.algorithm: a for a in report.assets}
+    assert by_alg["TLS 1.2"].pqc_status == PQCStatus.QUANTUM_VULNERABLE
+    assert by_alg["ECDHE-ECDSA-CHACHA20-POLY1305"].pqc_status == PQCStatus.SAFE

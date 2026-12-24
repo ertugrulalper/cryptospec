@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from typer.testing import CliRunner
 
 from cryptospec import __version__
@@ -451,3 +454,72 @@ def test_cli_mcp_help_and_root_validation(tmp_path: Path) -> None:
         allowed_root=workspace.resolve(strict=True),
         allow_private_ips=True,
     )
+
+
+def test_cli_mcp_defaults_root_to_cwd_and_allows_root_slash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cryptospec mcp defaults --root to cwd; passing --root / opts into full access."""
+    monkeypatch.chdir(tmp_path)
+    with patch("cryptospec.cli.run_mcp_server") as mock_run:
+        res_default = runner.invoke(app, ["mcp"], env=CLI_ENV)
+    assert res_default.exit_code == 0
+    mock_run.assert_called_once_with(
+        allowed_root=tmp_path.resolve(strict=True),
+        allow_private_ips=False,
+    )
+
+    with patch("cryptospec.cli.run_mcp_server") as mock_run:
+        res_root = runner.invoke(app, ["mcp", "--root", "/"], env=CLI_ENV)
+    assert res_root.exit_code == 0
+    mock_run.assert_called_once_with(
+        allowed_root=Path("/").resolve(strict=True),
+        allow_private_ips=False,
+    )
+
+
+def test_cli_output_rejects_fifo_sets_0600_and_handles_surrogates(tmp_path: Path) -> None:
+    """--output rejects FIFOs without blocking, creates 0o600 files, and handles surrogates."""
+    safe_dir = REPO_ROOT / "fixtures" / "safe"
+
+    # Regular output file is created with 0o600 permissions
+    out_file = tmp_path / "secure.json"
+    res_ok = runner.invoke(
+        app,
+        ["scan-code", str(safe_dir), "--format", "json", "--output", str(out_file)],
+        env=CLI_ENV,
+    )
+    assert res_ok.exit_code == 0
+    if os.name == "posix":
+        assert stat.S_IMODE(out_file.stat().st_mode) == 0o600
+
+    # FIFO path is rejected cleanly without blocking
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "output.fifo"
+        os.mkfifo(fifo_path)
+        res_fifo = runner.invoke(
+            app,
+            ["scan-code", str(safe_dir), "--format", "json", "--output", str(fifo_path)],
+            env=CLI_ENV,
+        )
+        assert res_fifo.exit_code == 2
+        assert "non-regular" in res_fifo.stderr.lower()
+
+    # Surrogate characters in report fields never crash CLI UTF-8 writes
+    surrogate_report = ScanReport(
+        target="bad\ud800.py",
+        scan_type="code",
+        files_scanned=1,
+        errors=["Failed to read bad\ud800.py"],
+    )
+    surrogate_out = tmp_path / "surrogate.md"
+    with patch("cryptospec.cli.scan_code_path", return_value=surrogate_report):
+        res_surr = runner.invoke(
+            app,
+            ["scan-code", str(safe_dir), "--format", "prompt", "--output", str(surrogate_out)],
+            env=CLI_ENV,
+        )
+    assert res_surr.exit_code == 0
+    written = surrogate_out.read_text(encoding="utf-8")
+    assert "bad?.py" in written

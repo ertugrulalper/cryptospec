@@ -178,6 +178,16 @@ def _parse_and_validate_url(url: str) -> tuple[str, str, int, str]:
     if not (1 <= resolved_port <= 65535):
         raise ValueError(f"Port {resolved_port} is out of valid TCP range (1-65535).")
 
+    # Reject malformed DNS labels (overlong/empty) and invalid IDNA hostnames early
+    if _parse_ip_literal(host) is None:
+        try:
+            host.encode("idna")
+        except UnicodeError as exc:
+            raise ValueError(
+                f"Invalid hostname '{sanitize_display_text(host, max_length=120)}': "
+                f"{sanitize_display_text(str(exc), max_length=120)}"
+            ) from exc
+
     # Reconstruct request URL without embedded userinfo/credentials
     host_for_url = f"[{host}]" if ":" in host else host
     default_port = 443 if scheme == "https" else 80
@@ -185,6 +195,12 @@ def _parse_and_validate_url(url: str) -> tuple[str, str, int, str]:
     path = parsed.path or "/"
     query = f"?{parsed.query}" if parsed.query else ""
     safe_request_url = f"{scheme}://{netloc}{path}{query}"
+    try:
+        httpx.URL(safe_request_url)
+    except httpx.InvalidURL as exc:
+        raise ValueError(
+            f"Invalid target URL: {sanitize_display_text(str(exc), max_length=120)}"
+        ) from exc
     return scheme, host, resolved_port, safe_request_url
 
 
@@ -292,7 +308,13 @@ def validate_public_host(host: str, port: int) -> list[str]:
             )
         return [str(literal_ip)]
 
-    addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    try:
+        addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except UnicodeError as exc:
+        raise ValueError(
+            f"Invalid target hostname '{safe_host}': "
+            f"{sanitize_display_text(str(exc), max_length=120)}"
+        ) from exc
     validated_ips: list[str] = []
     seen: set[str] = set()
     for _family, _socktype, _proto, _canonname, sockaddr in addr_infos:
@@ -902,6 +924,44 @@ def _inspect_set_cookie_headers(
             findings_by_name[dedup_key] = finding
 
 
+def _build_pinned_http_request(
+    request_url: str,
+    *,
+    scheme: str,
+    host: str,
+    port: int,
+    pinned_ip: str | None,
+) -> tuple[str, dict[str, str], dict[str, str]]:
+    """Build an IP-pinned HTTP(S) request URL, Host header, and TLS SNI extension."""
+    if pinned_ip is None:
+        return request_url, {}, {}
+
+    parsed = urlparse(request_url)
+    ip_for_url = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    default_port = 443 if scheme == "https" else 80
+    pinned_netloc = ip_for_url if port == default_port else f"{ip_for_url}:{port}"
+    path = parsed.path or "/"
+    query = f"?{parsed.query}" if parsed.query else ""
+    pinned_url = f"{scheme}://{pinned_netloc}{path}{query}"
+
+    is_ip_literal = _parse_ip_literal(host) is not None
+    ascii_host = (
+        host.encode("idna").decode("ascii")
+        if (not is_ip_literal and not host.isascii())
+        else host
+    )
+    header_host = (
+        f"[{ascii_host}]"
+        if (":" in ascii_host and not ascii_host.startswith("["))
+        else ascii_host
+    )
+    host_header = header_host if port == default_port else f"{header_host}:{port}"
+
+    req_headers = {"Host": host_header}
+    req_extensions: dict[str, str] = {"sni_hostname": ascii_host} if scheme == "https" else {}
+    return pinned_url, req_headers, req_extensions
+
+
 def _fetch_and_inspect_http(
     request_url: str,
     *,
@@ -915,13 +975,17 @@ def _fetch_and_inspect_http(
     allow_private_ips: bool,
     report: ScanReport,
     metadata: TLSMetadata,
+    pinned_ip: str | None = None,
 ) -> None:
     """Stream passive HTTP GET headers with manual same-host redirect handling."""
     origin_host = host.lower()
     origin_port = port
     current_url = request_url
     current_scheme = scheme
+    current_host = host
+    current_port = port
     current_target = target
+    current_pinned_ip = pinned_ip
     redirects_followed = 0
     last_https_hsts: tuple[str, str | None] | None = None
     cookie_findings_by_name: dict[str, CryptoFinding] = {}
@@ -930,10 +994,28 @@ def _fetch_and_inspect_http(
         timeout=timeout,
         follow_redirects=False,
         verify=http_verify_tls,
+        trust_env=allow_private_ips,
         headers={"User-Agent": f"CryptoSpec/{__version__} (Passive Security Audit)"},
     ) as client:
         while True:
-            with client.stream("GET", current_url) as response:
+            if current_pinned_ip is not None:
+                wire_url, req_headers, req_extensions = _build_pinned_http_request(
+                    current_url,
+                    scheme=current_scheme,
+                    host=current_host,
+                    port=current_port,
+                    pinned_ip=current_pinned_ip,
+                )
+                stream_cm = client.stream(
+                    "GET",
+                    wire_url,
+                    headers=req_headers,
+                    extensions=req_extensions,
+                )
+            else:
+                stream_cm = client.stream("GET", current_url)
+
+            with stream_cm as response:
                 metadata.http_status = response.status_code
                 status_code = response.status_code
                 hsts_raw = response.headers.get("strict-transport-security")
@@ -967,14 +1049,23 @@ def _fetch_and_inspect_http(
                 break
 
             next_target = _build_safe_target(next_scheme, next_host, next_port)
+            next_pinned_ip: str | None = None
 
             if not allow_private_ips:
                 try:
-                    validate_public_host(next_host, next_port)
+                    next_ips = validate_public_host(next_host, next_port)
+                    next_pinned_ip = next_ips[0]
                 except SSRFBlockedError as exc:
                     msg = f"Redirect blocked by SSRF policy: {exc}"
                     report.errors.append(msg)
                     metadata.redirect_note = f"Blocked redirect to private/internal {next_target}"
+                    break
+                except (ValueError, UnicodeError) as exc:
+                    report.errors.append(
+                        f"Invalid redirect target hostname {next_target}: "
+                        f"{sanitize_display_text(str(exc), max_length=160)}"
+                    )
+                    metadata.redirect_note = f"Stopped at invalid redirect target {next_target}"
                     break
                 except socket.gaierror as exc:
                     report.errors.append(
@@ -1020,7 +1111,10 @@ def _fetch_and_inspect_http(
             redirects_followed += 1
             current_url = next_request_url
             current_scheme = next_scheme
+            current_host = next_host
+            current_port = next_port
             current_target = next_target
+            current_pinned_ip = next_pinned_ip
 
     if last_https_hsts is not None:
         _inspect_hsts_header(
@@ -1072,6 +1166,12 @@ def analyze_web_tls(
         except SSRFBlockedError as exc:
             report.errors.append(str(exc))
             return report
+        except (ValueError, UnicodeError) as exc:
+            report.errors.append(
+                f"Invalid target hostname for {target}: "
+                f"{sanitize_display_text(str(exc), max_length=160)}"
+            )
+            return report
         except socket.gaierror as exc:
             report.errors.append(
                 f"DNS resolution failed for {target}: "
@@ -1111,7 +1211,7 @@ def analyze_web_tls(
         except ConnectionRefusedError:
             tls_reachable = False
             report.errors.append(f"Connection refused by {target}.")
-        except (ssl.SSLError, OSError) as exc:
+        except (ssl.SSLError, OSError, UnicodeError) as exc:
             tls_reachable = False
             report.errors.append(
                 f"TLS handshake failed for {target}: "
@@ -1157,12 +1257,15 @@ def analyze_web_tls(
                         algorithm=metadata.protocol_version or "TLS",
                     )
                 )
-            elif metadata.protocol_version == "TLSv1.3":
+            elif metadata.protocol_version in {"TLSv1.2", "TLSv1.3"}:
+                proto_label = (
+                    "TLS 1.3" if metadata.protocol_version == "TLSv1.3" else "TLS 1.2"
+                )
                 report.assets.append(
                     CryptoAsset(
-                        algorithm="TLS 1.3",
+                        algorithm=proto_label,
                         category=CryptoCategory.PROTOCOL,
-                        pqc_status=PQCStatus.SAFE,
+                        pqc_status=PQCStatus.QUANTUM_VULNERABLE,
                         location=tls_loc,
                         primitive="transport-protocol",
                     )
@@ -1230,6 +1333,7 @@ def analyze_web_tls(
                 allow_private_ips=allow_private_ips,
                 report=report,
                 metadata=metadata,
+                pinned_ip=validated_connect_host,
             )
         except httpx.TimeoutException:
             report.errors.append(f"HTTP request timed out after {timeout:.1f}s for {target}.")
@@ -1237,7 +1341,7 @@ def analyze_web_tls(
             report.errors.append(
                 f"HTTP request exceeded redirect limit ({max_redirects}) for {target}."
             )
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, httpx.InvalidURL, UnicodeError) as exc:
             report.errors.append(
                 f"HTTP request failed for {target}: {_redact_error_message(str(exc))}"
             )

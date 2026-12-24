@@ -104,9 +104,13 @@ class _FakeHTTPXClient:
         self,
         handler: Callable[[str], httpx.Response],
         captured_urls: list[str],
+        captured_headers: list[dict[str, str] | None] | None = None,
+        captured_extensions: list[dict[str, Any] | None] | None = None,
     ) -> None:
         self._handler = handler
         self._captured_urls = captured_urls
+        self._captured_headers = captured_headers
+        self._captured_extensions = captured_extensions
 
     def __enter__(self) -> _FakeHTTPXClient:
         return self
@@ -115,9 +119,20 @@ class _FakeHTTPXClient:
         return None
 
     @contextmanager
-    def stream(self, method: str, url: str) -> Iterator[httpx.Response]:
+    def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        extensions: dict[str, Any] | None = None,
+    ) -> Iterator[httpx.Response]:
         assert method == "GET"
         self._captured_urls.append(url)
+        if self._captured_headers is not None:
+            self._captured_headers.append(headers)
+        if self._captured_extensions is not None:
+            self._captured_extensions.append(extensions)
         yield self._handler(url)
 
 
@@ -475,8 +490,8 @@ def test_audit_web_tls_blocks_redirect_target_resolving_to_private_ip() -> None:
     ):
         result = tools.audit_web_tls("https://public.test/")
 
-    # Only the initial public URL was requested; redirect target was blocked before connecting
-    assert requested_urls == ["https://public.test/"]
+    # Only the initial public IP was requested with Host + SNI; redirect target was blocked
+    assert requested_urls == ["https://93.184.216.34/"]
     assert result.get("blocked") is True
     assert any("redirect blocked by ssrf policy" in err.lower() for err in result["errors"])
     assert result["tls_metadata"]["redirect_note"] is not None
@@ -521,7 +536,7 @@ def test_audit_web_tls_blocks_same_host_dns_rebinding_on_redirect() -> None:
     ):
         result = tools.audit_web_tls("https://rebind.test/")
 
-    assert requested_urls == ["https://rebind.test/"]
+    assert requested_urls == ["https://93.184.216.34/"]
     assert result.get("blocked") is True
     assert any("redirect blocked by ssrf policy" in err.lower() for err in result["errors"])
 
@@ -650,3 +665,99 @@ def test_mcp_tools_emit_zero_stdout_output(
 
     captured = capsys.readouterr()
     assert captured.out == ""
+
+
+# ------------------------------------------------------------------
+# Security Hardening Regressions (Oracle, Budgets, Surrogates, Default Root)
+# ------------------------------------------------------------------
+def test_mcp_symlink_escape_returns_uniform_error_preventing_existence_oracle(
+    tmp_path: Path,
+) -> None:
+    """Existing vs nonexistent symlink targets outside root return identical boundary errors."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    existing_outside = outside / "exists.py"
+    existing_outside.write_text("x = 1\n", encoding="utf-8")
+
+    link_existing = workspace / "link_existing.py"
+    link_existing.symlink_to(existing_outside)
+    link_missing = workspace / "link_missing.py"
+    link_missing.symlink_to(outside / "does_not_exist.py")
+
+    tools = CryptoSpecMCPTools(allowed_root=workspace)
+    res_existing = tools.audit_path("link_existing.py")
+    res_missing = tools.audit_path("link_missing.py")
+    res_traversal = tools.audit_path("../outside/exists.py")
+
+    assert res_existing["blocked"] is True
+    assert res_missing["blocked"] is True
+    assert res_traversal["blocked"] is True
+    assert res_existing["errors"] == res_missing["errors"] == res_traversal["errors"]
+
+
+def test_mcp_max_files_scan_budget_and_cbom_size_cap(tmp_path: Path) -> None:
+    """MCP enforces max_files on directory scans and size caps on generated CBOM output."""
+    workspace = tmp_path / "many"
+    workspace.mkdir()
+    for idx in range(5):
+        (workspace / f"mod_{idx}.py").write_text(
+            "import hashlib\nhashlib.md5(b'data')\n",
+            encoding="utf-8",
+        )
+
+    limited_tools = CryptoSpecMCPTools(allowed_root=workspace, max_scan_files=2)
+    audit_res = limited_tools.audit_path(".")
+    assert audit_res["status"] == "ok"
+    assert audit_res["files_scanned"] == 2
+    assert any("file limit reached (2 files)" in e.lower() for e in audit_res["errors"])
+
+    # Tight CBOM output cap returns a structured error JSON instead of oversized payload
+    tight_cbom_tools = CryptoSpecMCPTools(allowed_root=workspace, max_cbom_bytes=1024)
+    cbom_res = json.loads(tight_cbom_tools.generate_cbom("."))
+    assert cbom_res["status"] == "error"
+    assert "exceeds maximum mcp output limit" in cbom_res["error"].lower()
+
+
+def test_mcp_rejects_lone_unicode_surrogates_cleanly(tmp_path: Path) -> None:
+    """Lone Unicode surrogates produce structured errors instead of UnicodeEncodeError."""
+    tools = CryptoSpecMCPTools(allowed_root=tmp_path)
+
+    snip_res = tools.audit_code_snippet("x = '\ud800'", "python")
+    assert snip_res["status"] == "error"
+    assert any("surrogate" in e.lower() for e in snip_res["errors"])
+
+    path_res = tools.audit_path("bad\ud800.py")
+    assert path_res["status"] == "error"
+    assert path_res.get("blocked") is True
+    assert any("surrogate" in e.lower() for e in path_res["errors"])
+
+
+def test_run_mcp_server_defaults_allowed_root_to_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_mcp_server defaults allowed_root to Path.cwd() when omitted."""
+    from cryptospec.mcp_server import run_mcp_server
+
+    monkeypatch.chdir(tmp_path)
+    captured_roots: list[Path | None] = []
+
+    class _DummyServer:
+        def run(self, transport: str = "stdio") -> None:
+            assert transport == "stdio"
+
+    def _fake_create(
+        *,
+        allowed_root: Path | None = None,
+        allow_private_ips: bool = False,
+    ) -> _DummyServer:
+        _ = allow_private_ips
+        captured_roots.append(allowed_root)
+        return _DummyServer()
+
+    with patch("cryptospec.mcp_server.create_mcp_server", side_effect=_fake_create):
+        run_mcp_server()
+
+    assert captured_roots == [tmp_path.resolve(strict=True)]

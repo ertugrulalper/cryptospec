@@ -7,12 +7,13 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from cryptospec import __version__
-from cryptospec.analyzers.rules import sanitize_display_text
+from cryptospec.analyzers.rules import sanitize_display_text, sanitize_prompt_path
 from cryptospec.models import (
     Confidence,
     CryptoCategory,
@@ -52,11 +53,16 @@ _CONFIDENCE_RANK: dict[Confidence, int] = {
     Confidence.LOW: 2,
 }
 
-_PQC_RANK: dict[PQCStatus, int] = {
+_PQC_RANK: dict[PQCStatus | None, int] = {
     PQCStatus.BROKEN: 0,
     PQCStatus.QUANTUM_VULNERABLE: 1,
     PQCStatus.SAFE: 2,
+    None: 3,
 }
+
+_SERIAL_NUMBER_RE = re.compile(
+    r"^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
 
 _SEVERITY_TO_CDX: dict[Severity, VulnSeverity] = {
     Severity.CRITICAL: "critical",
@@ -274,7 +280,7 @@ class _ComponentBucket:
     name: str
     category: CryptoCategory
     asset_type: AssetType
-    pqc_status: PQCStatus
+    pqc_status: PQCStatus | None
     primitive_hint: str | None = None
     rule_ids: set[str] = field(default_factory=set)
     highest_severity: Severity | None = None
@@ -287,8 +293,20 @@ class _ComponentBucket:
     protocol_metadata: TLSMetadata | None = None
     token_entropy_bits: int | None = None
 
-    def add_occurrence(self, location: Location, scan_type: str) -> None:
-        loc_str = sanitize_location_target(location, scan_type)
+    def add_occurrence(
+        self,
+        location: Location,
+        scan_type: str,
+        *,
+        resolved_root: Path | None = None,
+        raw_root: Path | None = None,
+    ) -> None:
+        loc_str = _relativize_occurrence_location(
+            location,
+            scan_type,
+            resolved_root=resolved_root,
+            raw_root=raw_root,
+        )
         line = (
             location.start_line
             if location.file_path and location.start_line is not None
@@ -341,20 +359,76 @@ def _slugify(value: str, max_len: int = 36) -> str:
     return slug or "asset"
 
 
+def _resolve_code_scan_root(report: ScanReport) -> tuple[str, Path | None, Path | None]:
+    """Derive a non-leaking subject name and scan root for relativizing code CBOM paths."""
+    if (
+        report.scan_type != "code"
+        or "://" in report.target
+        or report.target.strip().startswith("<")
+    ):
+        return sanitize_report_target(report), None, None
+
+    raw_target = Path(report.target)
+    try:
+        exists = raw_target.exists()
+    except OSError:
+        exists = False
+
+    if exists:
+        if raw_target.is_dir():
+            resolved_root = raw_target.resolve()
+            subject_name = sanitize_prompt_path(raw_target.name or resolved_root.name or "/")
+            return subject_name, resolved_root, raw_target
+        resolved_root = raw_target.resolve().parent
+        subject_name = sanitize_prompt_path(raw_target.name)
+        return subject_name, resolved_root, raw_target.parent
+
+    if raw_target.is_absolute():
+        subject_name = sanitize_prompt_path(raw_target.name or "/")
+        return subject_name, None, raw_target
+    return sanitize_prompt_path(report.target), None, raw_target
+
+
+def _relativize_occurrence_location(
+    location: Location,
+    scan_type: str,
+    *,
+    resolved_root: Path | None,
+    raw_root: Path | None,
+) -> str:
+    """Return a sanitized occurrence location, relativized against the scan root when possible."""
+    if scan_type == "code" and location.file_path:
+        fp = Path(location.file_path)
+        if resolved_root is not None:
+            try:
+                rel = fp.resolve().relative_to(resolved_root)
+                return sanitize_prompt_path(rel.as_posix())
+            except (OSError, ValueError):
+                pass
+        if raw_root is not None:
+            try:
+                rel = fp.relative_to(raw_root)
+                return sanitize_prompt_path(rel.as_posix())
+            except ValueError:
+                pass
+    return sanitize_location_target(location, scan_type)
+
+
 def _make_component_bom_ref(
     asset_type: AssetType,
     name: str,
     category: CryptoCategory,
-    pqc_status: PQCStatus,
+    pqc_status: PQCStatus | None,
 ) -> str:
-    canonical = f"{asset_type}|{name.lower()}|{category.value}|{pqc_status.value}"
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+    pqc_val = pqc_status.value if pqc_status is not None else "UNKNOWN"
+    canonical = f"{asset_type}|{name.lower()}|{category.value}|{pqc_val}"
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
     return f"crypto-{asset_type}-{_slugify(name)}-{digest}"
 
 
 def _make_vuln_bom_ref(rule_id: str, component_bom_ref: str) -> str:
     canonical = f"{rule_id}|{component_bom_ref}"
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
     return f"vuln-{_slugify(rule_id, max_len=24)}-{digest}"
 
 
@@ -459,7 +533,15 @@ def _infer_algorithm_properties(
     elif category == CryptoCategory.KDF:
         primitive = "kdf"
     elif category == CryptoCategory.PRNG:
-        primitive = "drbg"
+        is_non_crypto_prng = (
+            upper == "RANDOM"
+            or upper.startswith("RANDOM.")
+            or "MATH.RANDOM" in upper
+            or "MERSENNE" in upper
+            or "XORSHIFT" in upper
+            or "LCG" in upper
+        )
+        primitive = "other" if is_non_crypto_prng else "drbg"
     elif category == CryptoCategory.SIGNATURE:
         primitive = "signature"
     elif category == CryptoCategory.COMPARISON:
@@ -598,19 +680,29 @@ def _infer_certificate_properties(
     )
 
 
-def _cert_sig_pqc_status(sig_alg: str) -> PQCStatus:
+def _cert_sig_pqc_status(sig_alg: str) -> PQCStatus | None:
     lowered = sig_alg.lower()
     if any(weak in lowered for weak in ("md2", "md4", "md5", "sha1", "sha-1")):
         return PQCStatus.BROKEN
+    if any(
+        pqc in lowered
+        for pqc in ("ml-dsa", "slh-dsa", "dilithium", "sphincs", "falcon", "lms", "xmss")
+    ):
+        return PQCStatus.SAFE
     if any(asym in lowered for asym in ("rsa", "ecdsa", "ed25519", "ed448", "dsa")):
         return PQCStatus.QUANTUM_VULNERABLE
-    return PQCStatus.SAFE
+    return None
 
 
-def _cert_key_pqc_status(tls_metadata: TLSMetadata) -> PQCStatus:
-    if tls_metadata.cert_verified is False:
-        return PQCStatus.BROKEN
+def _cert_key_pqc_status(tls_metadata: TLSMetadata) -> PQCStatus | None:
     key_type = (tls_metadata.cert_key_type or "").upper()
+    if not key_type:
+        return None
+    if any(
+        pqc in key_type
+        for pqc in ("ML-DSA", "ML-KEM", "SLH-DSA", "DILITHIUM", "KYBER", "FALCON")
+    ):
+        return PQCStatus.SAFE
     if "DSA" in key_type and "ECDSA" not in key_type and "ED" not in key_type:
         return PQCStatus.BROKEN
     if (
@@ -619,9 +711,19 @@ def _cert_key_pqc_status(tls_metadata: TLSMetadata) -> PQCStatus:
         and tls_metadata.cert_key_bits < 2048
     ):
         return PQCStatus.BROKEN
-    if any(asym in key_type for asym in ("RSA", "ECDSA", "ED25519", "ED448")):
+    if (
+        ("EC" in key_type or "ECDSA" in key_type)
+        and "ED" not in key_type
+        and tls_metadata.cert_key_bits is not None
+        and tls_metadata.cert_key_bits < 224
+    ):
+        return PQCStatus.BROKEN
+    if any(
+        asym in key_type
+        for asym in ("RSA", "ECDSA", "EC", "ED25519", "ED448", "X25519", "X448")
+    ):
         return PQCStatus.QUANTUM_VULNERABLE
-    return PQCStatus.SAFE
+    return None
 
 
 def _has_certificate_metadata(meta: TLSMetadata) -> bool:
@@ -648,8 +750,17 @@ def build_cbom(
     ts = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
     timestamp_iso = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    resolved_serial = serial_number or f"urn:uuid:{uuid.uuid4()}"
-    safe_target = sanitize_report_target(report)
+    if serial_number is not None:
+        if not _SERIAL_NUMBER_RE.match(serial_number):
+            raise ValueError(
+                "Invalid CycloneDX serial_number: must match "
+                "'urn:uuid:<lowercase-rfc4122-uuid>'."
+            )
+        resolved_serial = serial_number
+    else:
+        resolved_serial = f"urn:uuid:{uuid.uuid4()}"
+
+    safe_target, resolved_root, raw_root = _resolve_code_scan_root(report)
 
     subject_type: Literal["application", "service", "data"]
     if report.scan_type == "web":
@@ -679,12 +790,12 @@ def build_cbom(
             CBOMProperty(name="cryptospec:files-scanned", value=str(report.files_scanned))
         )
 
-    buckets: dict[tuple[AssetType, str, CryptoCategory, PQCStatus], _ComponentBucket] = {}
+    buckets: dict[tuple[AssetType, str, CryptoCategory, PQCStatus | None], _ComponentBucket] = {}
 
     def get_or_create_bucket(
         algorithm: str,
         category: CryptoCategory,
-        pqc_status: PQCStatus,
+        pqc_status: PQCStatus | None,
         *,
         primitive_hint: str | None = None,
     ) -> _ComponentBucket:
@@ -719,7 +830,12 @@ def build_cbom(
             asset.pqc_status,
             primitive_hint=asset.primitive,
         )
-        bucket.add_occurrence(asset.location, report.scan_type)
+        bucket.add_occurrence(
+            asset.location,
+            report.scan_type,
+            resolved_root=resolved_root,
+            raw_root=raw_root,
+        )
         if bucket.asset_type == "related-crypto-material" and token_bits is not None:
             bucket.token_entropy_bits = token_bits
         if bucket.asset_type == "protocol" and report.tls_metadata is not None:
@@ -729,12 +845,27 @@ def build_cbom(
     vuln_buckets: dict[tuple[str, str], _VulnBucket] = {}
 
     for finding in report.findings:
+        # Keep certificate trust/hostname verification failures distinct from algorithm PQC strength
+        if finding.category == CryptoCategory.CERTIFICATE and finding.rule_id == "CS-TLS-005":
+            finding_pqc: PQCStatus | None = (
+                _cert_key_pqc_status(report.tls_metadata)
+                if report.tls_metadata is not None
+                else None
+            )
+        else:
+            finding_pqc = finding.pqc_status
+
         bucket = get_or_create_bucket(
             finding.algorithm,
             finding.category,
-            finding.pqc_status,
+            finding_pqc,
         )
-        bucket.add_occurrence(finding.location, report.scan_type)
+        bucket.add_occurrence(
+            finding.location,
+            report.scan_type,
+            resolved_root=resolved_root,
+            raw_root=raw_root,
+        )
         bucket.record_finding_meta(finding)
         if bucket.asset_type == "related-crypto-material" and token_bits is not None:
             bucket.token_entropy_bits = token_bits
@@ -778,10 +909,16 @@ def build_cbom(
                 for b in buckets.values()
             )
             if not has_tls_protocol:
+                proto_pqc = (
+                    PQCStatus.BROKEN
+                    if tls_meta.protocol_version
+                    in {"SSLv2", "SSLv3", "TLSv1", "TLSv1.0", "TLSv1.1"}
+                    else PQCStatus.QUANTUM_VULNERABLE
+                )
                 proto_bucket = get_or_create_bucket(
                     tls_meta.protocol_version,
                     CryptoCategory.PROTOCOL,
-                    PQCStatus.SAFE,
+                    proto_pqc,
                     primitive_hint="transport-protocol",
                 )
                 proto_bucket.add_occurrence(tls_target_loc, report.scan_type)
@@ -888,10 +1025,22 @@ def build_cbom(
         )
         evidence = CBOMEvidence(occurrences=sorted_occurrences) if sorted_occurrences else None
 
+        pqc_prop_val = bucket.pqc_status.value if bucket.pqc_status is not None else "UNKNOWN"
         props: list[CBOMProperty] = [
-            CBOMProperty(name="cryptospec:pqc-status", value=bucket.pqc_status.value),
+            CBOMProperty(name="cryptospec:pqc-status", value=pqc_prop_val),
             CBOMProperty(name="cryptospec:category", value=bucket.category.value),
         ]
+        if (
+            bucket.asset_type == "certificate"
+            and bucket.cert_metadata is not None
+            and bucket.cert_metadata.cert_verified is not None
+        ):
+            props.append(
+                CBOMProperty(
+                    name="cryptospec:cert-verified",
+                    value="true" if bucket.cert_metadata.cert_verified else "false",
+                )
+            )
         if bucket.highest_severity is not None:
             props.append(
                 CBOMProperty(name="cryptospec:severity", value=bucket.highest_severity.value)

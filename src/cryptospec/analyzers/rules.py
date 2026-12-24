@@ -20,15 +20,25 @@ RuleDomain = Literal["py", "js", "tls", "tok"]
 LanguageCode = RuleDomain
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_UNICODE_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 _SAFE_PROMPT_TOKEN_RE = re.compile(r"^[A-Za-z0-9._\-+]{1,48}$")
 _SAFE_PROMPT_TARGET_RE = re.compile(r"^[A-Za-z0-9._:/\-\[\]]{1,120}$")
-_SAFE_PROMPT_PATH_RE = re.compile(r"[\x00-\x1f\x7f-\x9f`]+")
+_SAFE_PROMPT_PATH_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff`]+"
+)
+
+
+def _normalize_utf8_text(value: str) -> str:
+    """Replace any lone Unicode surrogates so downstream UTF-8 encoding never fails."""
+    return value.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def sanitize_display_text(value: str, max_length: int = 64) -> str:
-    """Strip ANSI escapes and control characters and truncate source-derived text."""
-    cleaned = _ANSI_ESCAPE_RE.sub("", value)
+    """Strip ANSI escapes, bidi/zero-width, and control characters and truncate text."""
+    cleaned = _normalize_utf8_text(value)
+    cleaned = _ANSI_ESCAPE_RE.sub("", cleaned)
+    cleaned = _UNICODE_INVISIBLE_RE.sub("", cleaned)
     cleaned = _CONTROL_CHARS_RE.sub(" ", cleaned)
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > max_length:
@@ -39,10 +49,11 @@ def sanitize_display_text(value: str, max_length: int = 64) -> str:
 
 
 def sanitize_prompt_path(file_path: str | None) -> str:
-    """Return a prompt-safe file path representation without control chars or backticks."""
+    """Return a prompt-safe file path representation without control/bidi chars or backticks."""
     if not file_path:
         return "<unknown>"
-    cleaned = _ANSI_ESCAPE_RE.sub("", file_path)
+    cleaned = _normalize_utf8_text(file_path)
+    cleaned = _ANSI_ESCAPE_RE.sub("", cleaned)
     cleaned = _SAFE_PROMPT_PATH_RE.sub("", cleaned).strip()
     if len(cleaned) > 160:
         return f"...{cleaned[-157:]}"
@@ -1346,7 +1357,7 @@ def build_finding(
 
     prompt_vars: dict[str, str] = {
         "algorithm": safe_prompt_label(safe_algorithm),
-        "file_path": safe_path,
+        "file_path": f"`{safe_path}`",
         "line": line_str,
         "target": safe_target_prompt,
     }

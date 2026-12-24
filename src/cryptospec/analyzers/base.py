@@ -480,6 +480,7 @@ def _discover_files_internal(
     target: Path,
     extensions: frozenset[str],
     ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
+    max_files: int | None = None,
 ) -> tuple[list[Path], list[str]]:
     if not target.exists():
         raise FileNotFoundError(f"Scan target does not exist: {target}")
@@ -491,6 +492,11 @@ def _discover_files_internal(
         if _is_ignored_filename(target.name):
             return [], warnings
         if target.suffix.lower() in normalized_exts:
+            if max_files is not None and max_files < 1:
+                warnings.append(
+                    f"Scan file limit reached ({max_files} files); remaining files were skipped."
+                )
+                return [], warnings
             return [target], warnings
         return [], warnings
 
@@ -518,6 +524,12 @@ def _discover_files_internal(
                 )
                 continue
             if candidate.is_file():
+                if max_files is not None and len(discovered) >= max_files:
+                    warnings.append(
+                        f"Scan file limit reached ({max_files} files); remaining files were "
+                        "skipped."
+                    )
+                    return discovered, warnings
                 discovered.append(candidate)
 
     return discovered, warnings
@@ -542,6 +554,7 @@ def scan_code_path(
     analyzers: Sequence[CodeAnalyzer],
     ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_files: int | None = None,
 ) -> ScanReport:
     """Scan a file or directory using the provided static analyzers."""
     report = ScanReport(target=str(target), scan_type="code")
@@ -559,6 +572,7 @@ def scan_code_path(
         target,
         extensions=frozenset(ext_to_analyzer.keys()),
         ignored_dirs=ignored_dirs,
+        max_files=max_files,
     )
     report.errors.extend(discovery_warnings)
 

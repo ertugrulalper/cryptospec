@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from cryptospec import __version__
 from cryptospec.analyzers import (
     JsTsASTAnalyzer,
@@ -202,7 +204,7 @@ def test_cbom_web_tls_and_certificate_properties_and_redaction() -> None:
             CryptoAsset(
                 algorithm="TLS 1.3",
                 category=CryptoCategory.PROTOCOL,
-                pqc_status=PQCStatus.SAFE,
+                pqc_status=PQCStatus.QUANTUM_VULNERABLE,
                 location=Location(
                     target="https://admin:super-secret-pass@example.test:443",
                     component="TLS Handshake",
@@ -300,6 +302,12 @@ def test_cbom_web_tls_and_certificate_properties_and_redaction() -> None:
     assert cert_props["notValidAfter"] == "2027-06-01T00:00:00+00:00"
     assert cert_props["certificateFormat"] == "X.509"
     assert cert_props["signatureAlgorithmRef"] in bom_refs
+    cert_meta_props = _props_map(cert_comps[0])
+    assert cert_meta_props["cryptospec:cert-verified"] == "true"
+    assert cert_meta_props["cryptospec:pqc-status"] == "QUANTUM_VULNERABLE"
+
+    # TLS 1.3 protocol component carries QUANTUM_VULNERABLE PQC status
+    assert _props_map(tls_comps[0])["cryptospec:pqc-status"] == "QUANTUM_VULNERABLE"
 
     # Actionable HSTS finding appears in vulnerabilities with parsed CWE [319]
     assert len(data["vulnerabilities"]) == 1
@@ -375,3 +383,144 @@ def test_cbom_omits_cwes_when_finding_has_no_cwe() -> None:
     data = json.loads(render_cbom_json(report))
     assert len(data["vulnerabilities"]) == 1
     assert "cwes" not in data["vulnerabilities"][0]
+
+
+def test_cbom_non_crypto_prng_is_other_and_bom_refs_use_64bit_digests() -> None:
+    """Non-cryptographic PRNGs map to primitive='other' and bom-refs use 16-hex-char digests."""
+    report = scan_code_path(
+        REPO_ROOT / "fixtures" / "vulnerable",
+        analyzers=[PythonASTAnalyzer(), JsTsASTAnalyzer()],
+    )
+    data = json.loads(render_cbom_json(report))
+
+    prng_comps = [
+        c
+        for c in data["components"]
+        if c["name"].startswith("random.") or c["name"] == "Math.random"
+    ]
+    assert len(prng_comps) >= 2
+    for comp in prng_comps:
+        assert comp["cryptoProperties"]["algorithmProperties"]["primitive"] == "other"
+
+    for comp in data["components"]:
+        suffix = comp["bom-ref"].rsplit("-", 1)[-1]
+        assert re.fullmatch(r"[0-9a-f]{16}", suffix), comp["bom-ref"]
+    for vuln in data["vulnerabilities"]:
+        suffix = vuln["bom-ref"].rsplit("-", 1)[-1]
+        assert re.fullmatch(r"[0-9a-f]{16}", suffix), vuln["bom-ref"]
+
+
+def test_cbom_relativizes_local_directory_paths_without_leaking_host_prefix(
+    tmp_path: Path,
+) -> None:
+    """Scanning a local directory emits relative paths in metadata and evidence occurrences."""
+    proj = tmp_path / "my-project"
+    sub = proj / "auth"
+    sub.mkdir(parents=True)
+    (sub / "login.py").write_text(
+        "import hashlib\ndef h(password):\n    return hashlib.md5(password).hexdigest()\n",
+        encoding="utf-8",
+    )
+
+    report = scan_code_path(proj, analyzers=[PythonASTAnalyzer()])
+    raw = render_cbom_json(report)
+    data = json.loads(raw)
+
+    assert data["metadata"]["component"]["name"] == "my-project"
+    assert str(tmp_path) not in raw
+    locs = {
+        occ["location"]
+        for comp in data["components"]
+        for occ in comp["evidence"]["occurrences"]
+    }
+    assert "auth/login.py" in locs
+
+
+def test_cbom_serial_number_validation() -> None:
+    """Custom serial_number overrides must match CycloneDX urn:uuid:<lowercase-uuid>."""
+    report = ScanReport(target="app.py", scan_type="code", files_scanned=1)
+
+    valid = build_cbom(report, serial_number="urn:uuid:11111111-2222-4333-8444-555555555555")
+    assert valid.serialNumber == "urn:uuid:11111111-2222-4333-8444-555555555555"
+
+    for bad in ("not-a-uuid", "urn:uuid:1234", "urn:uuid:11111111-2222-4333-8444-55555555555Z"):
+        with pytest.raises(ValueError, match="serial_number"):
+            build_cbom(report, serial_number=bad)
+
+
+def test_cbom_unknown_cert_algorithms_and_unverified_cert_separation() -> None:
+    """Unknown cert key/sig types are UNKNOWN (not SAFE); trust failures stay distinct."""
+    # Case 1: Unknown key & signature types -> UNKNOWN, not SAFE
+    unknown_report = ScanReport(
+        target="https://mystery.test:443",
+        scan_type="web",
+        tls_metadata=TLSMetadata(
+            url="https://mystery.test:443",
+            scheme="https",
+            host="mystery.test",
+            port=443,
+            protocol_version="TLSv1.2",
+            cert_verified=True,
+            cert_subject="CN=mystery.test",
+            cert_key_type="EXOTIC_CUSTOM_KEY",
+            cert_signature_algorithm="customExperimentalSig",
+        ),
+    )
+    unknown_data = json.loads(render_cbom_json(unknown_report))
+    cert_comp = next(
+        c for c in unknown_data["components"] if c["cryptoProperties"]["assetType"] == "certificate"
+    )
+    sig_comp = next(c for c in unknown_data["components"] if c["name"] == "customExperimentalSig")
+    proto_comp = next(
+        c for c in unknown_data["components"] if c["cryptoProperties"]["assetType"] == "protocol"
+    )
+    assert _props_map(cert_comp)["cryptospec:pqc-status"] == "UNKNOWN"
+    assert _props_map(sig_comp)["cryptospec:pqc-status"] == "UNKNOWN"
+    assert _props_map(proto_comp)["cryptospec:pqc-status"] == "QUANTUM_VULNERABLE"
+
+    # Case 2: Unverified RSA-2048 cert with CS-TLS-005 keeps key PQC status QUANTUM_VULNERABLE
+    unverified_report = ScanReport(
+        target="https://selfsigned.test:443",
+        scan_type="web",
+        tls_metadata=TLSMetadata(
+            url="https://selfsigned.test:443",
+            scheme="https",
+            host="selfsigned.test",
+            port=443,
+            protocol_version="TLSv1.3",
+            cert_verified=False,
+            cert_subject="CN=selfsigned.test",
+            cert_key_type="RSA",
+            cert_key_bits=2048,
+            cert_signature_algorithm="sha256WithRSAEncryption",
+        ),
+        findings=[
+            CryptoFinding(
+                rule_id="CS-TLS-005",
+                title="TLS Certificate Trust or Hostname Verification Failed",
+                severity=Severity.HIGH,
+                pqc_status=PQCStatus.BROKEN,
+                category=CryptoCategory.CERTIFICATE,
+                cwe_id="CWE-295",
+                algorithm="X.509",
+                location=Location(
+                    target="https://selfsigned.test:443",
+                    component="X.509 Certificate",
+                ),
+                why_weak="Self-signed certificate.",
+                remediation="Use a trusted CA.",
+                ai_fix_prompt="Deploy a CA-signed certificate.",
+            )
+        ],
+    )
+    unv_data = json.loads(render_cbom_json(unverified_report))
+    unv_cert = next(
+        c for c in unv_data["components"] if c["cryptoProperties"]["assetType"] == "certificate"
+    )
+    unv_props = _props_map(unv_cert)
+    assert unv_props["cryptospec:pqc-status"] == "QUANTUM_VULNERABLE"
+    assert unv_props["cryptospec:cert-verified"] == "false"
+    assert any(
+        v["id"] == "CS-TLS-005" and v["affects"] == [{"ref": unv_cert["bom-ref"]}]
+        for v in unv_data["vulnerabilities"]
+    )

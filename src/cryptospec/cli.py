@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import stat
 import sys
 from enum import StrEnum
 from pathlib import Path
@@ -62,25 +63,27 @@ def _version_callback(value: bool) -> None:
 def _render_report_text(report: ScanReport, output_format: OutputFormat) -> str:
     """Render a ScanReport to plain UTF-8 text for the requested format."""
     if output_format == OutputFormat.JSON:
-        return f"{render_json_report(report)}\n"
-    if output_format == OutputFormat.CBOM:
-        return f"{render_cbom_json(report)}\n"
-    if output_format == OutputFormat.PROMPT:
-        return render_fix_prompt(report)
-    buffer = io.StringIO()
-    plain_console = Console(
-        file=buffer,
-        force_terminal=False,
-        color_system=None,
-        no_color=True,
-        width=120,
-    )
-    render_terminal_report(report, console=plain_console)
-    return buffer.getvalue()
+        rendered = f"{render_json_report(report)}\n"
+    elif output_format == OutputFormat.CBOM:
+        rendered = f"{render_cbom_json(report)}\n"
+    elif output_format == OutputFormat.PROMPT:
+        rendered = render_fix_prompt(report)
+    else:
+        buffer = io.StringIO()
+        plain_console = Console(
+            file=buffer,
+            force_terminal=False,
+            color_system=None,
+            no_color=True,
+            width=120,
+        )
+        render_terminal_report(report, console=plain_console)
+        rendered = buffer.getvalue()
+    return rendered.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def _write_output_safely(output: Path, content: str, output_format: OutputFormat) -> None:
-    """Safely write UTF-8 report content without following symlinks at the target path."""
+    """Safely write UTF-8 report content to a regular file without following symlinks."""
     if output.is_symlink():
         typer.echo(
             f"Error: Refusing to overwrite symlink output path: {output}",
@@ -88,12 +91,27 @@ def _write_output_safely(output: Path, content: str, output_format: OutputFormat
         )
         raise typer.Exit(code=2)
 
-    if output.exists() and output.is_dir():
-        typer.echo(
-            f"Error: Output path is a directory, not a file: {output}",
-            err=True,
-        )
-        raise typer.Exit(code=2)
+    try:
+        pre_st = os.lstat(output)
+    except FileNotFoundError:
+        pre_st = None
+    except OSError as exc:
+        typer.echo(f"Error: Failed to inspect output path {output}: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    if pre_st is not None:
+        if stat.S_ISDIR(pre_st.st_mode):
+            typer.echo(
+                f"Error: Output path is a directory, not a file: {output}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        if not stat.S_ISREG(pre_st.st_mode):
+            typer.echo(
+                f"Error: Refusing to write to non-regular output path: {output}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
 
     parent = output.parent
     if parent.exists() and not parent.is_dir():
@@ -106,10 +124,31 @@ def _write_output_safely(output: Path, content: str, output_format: OutputFormat
     try:
         if not parent.exists():
             parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(output, flags, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(output, flags, 0o600)
+        fd_owned = True
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                typer.echo(
+                    f"Error: Refusing to write to non-regular output path: {output}",
+                    err=True,
+                )
+                raise typer.Exit(code=2)
+            os.ftruncate(fd, 0)
+            fd_owned = False
+            with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as handle:
+                handle.write(content)
+        finally:
+            if fd_owned:
+                os.close(fd)
+    except typer.Exit:
+        raise
     except OSError as exc:
         typer.echo(f"Error: Failed to write output to {output}: {exc}", err=True)
         raise typer.Exit(code=2) from exc
@@ -314,8 +353,9 @@ def mcp_command(
             "--root",
             "-r",
             help=(
-                "Optional workspace directory boundary restricting audit_path and "
-                "generate_cbom to files inside this directory."
+                "Workspace directory boundary restricting audit_path and generate_cbom "
+                "to files inside this directory (defaults to the current working directory; "
+                "pass --root / to allow full filesystem access)."
             ),
         ),
     ] = None,
@@ -331,19 +371,18 @@ def mcp_command(
     ] = False,
 ) -> None:
     """Run the CryptoSpec MCP server over stdio for AI coding agents."""
-    resolved_root: Path | None = None
-    if root is not None:
-        if not root.exists():
-            typer.echo(f"Error: --root path does not exist: {root}", err=True)
-            raise typer.Exit(code=2)
-        if not root.is_dir():
-            typer.echo(f"Error: --root path is not a directory: {root}", err=True)
-            raise typer.Exit(code=2)
-        try:
-            resolved_root = root.resolve(strict=True)
-        except OSError as exc:
-            typer.echo(f"Error: Unable to resolve --root path {root}: {exc}", err=True)
-            raise typer.Exit(code=2) from exc
+    target_root = root if root is not None else Path.cwd()
+    if not target_root.exists():
+        typer.echo(f"Error: --root path does not exist: {target_root}", err=True)
+        raise typer.Exit(code=2)
+    if not target_root.is_dir():
+        typer.echo(f"Error: --root path is not a directory: {target_root}", err=True)
+        raise typer.Exit(code=2)
+    try:
+        resolved_root = target_root.resolve(strict=True)
+    except OSError as exc:
+        typer.echo(f"Error: Unable to resolve --root path {target_root}: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
 
     run_mcp_server(
         allowed_root=resolved_root,
