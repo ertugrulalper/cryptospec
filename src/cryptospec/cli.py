@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import io
+import os
 import sys
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
 import typer
+from rich.console import Console
 
 from cryptospec import __version__
 from cryptospec.analyzers import (
@@ -19,7 +23,23 @@ from cryptospec.analyzers import (
     analyze_web_tls,
     scan_code_path,
 )
-from cryptospec.reporters import render_terminal_report
+from cryptospec.models import ScanReport
+from cryptospec.reporters import (
+    render_cbom_json,
+    render_fix_prompt,
+    render_json_report,
+    render_terminal_report,
+)
+
+
+class OutputFormat(StrEnum):
+    """Supported CLI output formats across CryptoSpec scan commands."""
+
+    TERMINAL = "terminal"
+    JSON = "json"
+    CBOM = "cbom"
+    PROMPT = "prompt"
+
 
 app = typer.Typer(
     name="cryptospec",
@@ -36,6 +56,85 @@ def _version_callback(value: bool) -> None:
     if value:
         typer.echo(f"cryptospec {__version__}")
         raise typer.Exit()
+
+
+def _render_report_text(report: ScanReport, output_format: OutputFormat) -> str:
+    """Render a ScanReport to plain UTF-8 text for the requested format."""
+    if output_format == OutputFormat.JSON:
+        return f"{render_json_report(report)}\n"
+    if output_format == OutputFormat.CBOM:
+        return f"{render_cbom_json(report)}\n"
+    if output_format == OutputFormat.PROMPT:
+        return render_fix_prompt(report)
+    buffer = io.StringIO()
+    plain_console = Console(
+        file=buffer,
+        force_terminal=False,
+        color_system=None,
+        no_color=True,
+        width=120,
+    )
+    render_terminal_report(report, console=plain_console)
+    return buffer.getvalue()
+
+
+def _write_output_safely(output: Path, content: str, output_format: OutputFormat) -> None:
+    """Safely write UTF-8 report content without following symlinks at the target path."""
+    if output.is_symlink():
+        typer.echo(
+            f"Error: Refusing to overwrite symlink output path: {output}",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    if output.exists() and output.is_dir():
+        typer.echo(
+            f"Error: Output path is a directory, not a file: {output}",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    parent = output.parent
+    if parent.exists() and not parent.is_dir():
+        typer.echo(
+            f"Error: Parent path is not a directory: {parent}",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    try:
+        if not parent.exists():
+            parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(output, flags, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    except OSError as exc:
+        typer.echo(f"Error: Failed to write output to {output}: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    typer.echo(f"Wrote {output_format.value} report to {output}", err=True)
+
+
+def _emit_report(
+    report: ScanReport,
+    *,
+    output_format: OutputFormat,
+    output: Path | None,
+) -> None:
+    """Emit a ScanReport to stdout or a file with zero ANSI noise on structured outputs."""
+    if output is not None:
+        content = _render_report_text(report, output_format)
+        _write_output_safely(output, content, output_format)
+        return
+
+    if output_format == OutputFormat.TERMINAL:
+        render_terminal_report(report)
+        return
+
+    content = _render_report_text(report, output_format)
+    sys.stdout.write(content)
+    sys.stdout.flush()
 
 
 @app.callback()
@@ -65,6 +164,23 @@ def scan_code(
             readable=True,
         ),
     ],
+    output_format: Annotated[
+        OutputFormat,
+        typer.Option(
+            "--format",
+            "-f",
+            case_sensitive=False,
+            help="Output format: terminal, json, cbom, or prompt.",
+        ),
+    ] = OutputFormat.TERMINAL,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Write report output to a UTF-8 file instead of stdout.",
+        ),
+    ] = None,
     no_fail: Annotated[
         bool,
         typer.Option(
@@ -76,7 +192,7 @@ def scan_code(
     """Statically scan Python and JS/TS source code for cryptographic flaws."""
     analyzers: list[CodeAnalyzer] = [PythonASTAnalyzer(), JsTsASTAnalyzer()]
     report = scan_code_path(path, analyzers=analyzers)
-    render_terminal_report(report)
+    _emit_report(report, output_format=output_format, output=output)
     if not no_fail and report.has_actionable_findings():
         raise typer.Exit(code=1)
 
@@ -97,6 +213,23 @@ def scan_web(
             help="Network timeout in seconds for passive TLS and HTTP requests.",
         ),
     ] = DEFAULT_WEB_TIMEOUT,
+    output_format: Annotated[
+        OutputFormat,
+        typer.Option(
+            "--format",
+            "-f",
+            case_sensitive=False,
+            help="Output format: terminal, json, cbom, or prompt.",
+        ),
+    ] = OutputFormat.TERMINAL,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Write report output to a UTF-8 file instead of stdout.",
+        ),
+    ] = None,
     no_fail: Annotated[
         bool,
         typer.Option(
@@ -107,7 +240,7 @@ def scan_web(
 ) -> None:
     """Passively audit a web endpoint's TLS protocol, certificate, HSTS, and cookies."""
     report = analyze_web_tls(url, timeout=timeout)
-    render_terminal_report(report)
+    _emit_report(report, output_format=output_format, output=output)
     if not no_fail and report.has_actionable_findings():
         raise typer.Exit(code=1)
 
@@ -127,6 +260,23 @@ def scan_token(
             help="Read the token from standard input to avoid saving it in shell history.",
         ),
     ] = False,
+    output_format: Annotated[
+        OutputFormat,
+        typer.Option(
+            "--format",
+            "-f",
+            case_sensitive=False,
+            help="Output format: terminal, json, cbom, or prompt.",
+        ),
+    ] = OutputFormat.TERMINAL,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Write report output to a UTF-8 file instead of stdout.",
+        ),
+    ] = None,
     no_fail: Annotated[
         bool,
         typer.Option(
@@ -150,6 +300,6 @@ def scan_token(
         raise typer.Exit(code=2)
 
     report = analyze_token(raw_token)
-    render_terminal_report(report)
+    _emit_report(report, output_format=output_format, output=output)
     if not no_fail and report.has_actionable_findings():
         raise typer.Exit(code=1)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -213,3 +214,196 @@ def test_cli_scan_token_positional_stdin_and_masking() -> None:
     assert res_huge.exit_code == 0
     assert "exceeds maximum supported length" in res_huge.output
     assert "<redacted>" in res_huge.output
+
+
+def test_cli_scan_code_formats_and_zero_ansi_stdout() -> None:
+    """scan-code supports json, cbom, and prompt on clean stdout with zero ANSI escapes."""
+    target = REPO_ROOT / "fixtures" / "vulnerable"
+
+    # --format json (actionable -> exit code 1)
+    res_json = runner.invoke(app, ["scan-code", str(target), "--format", "json"], env=CLI_ENV)
+    assert res_json.exit_code == 1
+    assert "\x1b" not in res_json.stdout
+    parsed_report = ScanReport.model_validate_json(res_json.stdout)
+    assert parsed_report.scan_type == "code"
+    assert len(parsed_report.findings) > 0
+
+    # --format cbom with --no-fail -> exit code 0 and valid CycloneDX v1.6 JSON
+    res_cbom = runner.invoke(
+        app,
+        ["scan-code", str(target), "-f", "cbom", "--no-fail"],
+        env=CLI_ENV,
+    )
+    assert res_cbom.exit_code == 0
+    assert "\x1b" not in res_cbom.stdout
+    cbom = json.loads(res_cbom.stdout)
+    assert cbom["bomFormat"] == "CycloneDX"
+    assert cbom["specVersion"] == "1.6"
+    assert len(cbom["components"]) > 0
+    assert len(cbom["vulnerabilities"]) > 0
+
+    # --format prompt -> clean Markdown on stdout with zero ANSI escapes
+    res_prompt = runner.invoke(
+        app,
+        ["scan-code", str(target), "--format", "prompt", "--no-fail"],
+        env=CLI_ENV,
+    )
+    assert res_prompt.exit_code == 0
+    assert "\x1b" not in res_prompt.stdout
+    assert res_prompt.stdout.startswith("# CryptoSpec Cryptographic Remediation Prompt")
+    assert "## Priority: CRITICAL" in res_prompt.stdout
+
+
+def test_cli_scan_web_formats_and_output_file(tmp_path: Path) -> None:
+    """scan-web supports --format json/cbom/prompt and --output with clean stdout."""
+    mock_report = ScanReport(
+        target="https://example.test:443",
+        scan_type="web",
+        tls_metadata=TLSMetadata(
+            url="https://example.test:443",
+            scheme="https",
+            host="example.test",
+            port=443,
+            protocol_version="TLSv1.0",
+            cipher_suite="RC4-SHA",
+            has_pfs=False,
+            cert_subject="CN=example.test",
+            cert_issuer="CN=Example CA",
+            cert_signature_algorithm="sha256WithRSAEncryption",
+            http_status=200,
+        ),
+        findings=[
+            CryptoFinding(
+                rule_id="CS-TLS-002",
+                title="Deprecated TLS/SSL Protocol Version (TLSv1.0)",
+                severity=Severity.CRITICAL,
+                pqc_status=PQCStatus.BROKEN,
+                category=CryptoCategory.PROTOCOL,
+                cwe_id="CWE-327",
+                algorithm="TLSv1.0",
+                location=Location(target="https://example.test:443", component="TLS Handshake"),
+                why_weak="TLSv1.0 is deprecated.",
+                remediation="Enforce TLS 1.3.",
+                ai_fix_prompt="Upgrade TLS configuration to TLS 1.3.",
+            )
+        ],
+    )
+
+    cbom_file = tmp_path / "nested" / "web-cbom.json"
+    with patch("cryptospec.cli.analyze_web_tls", return_value=mock_report):
+        res_file = runner.invoke(
+            app,
+            ["scan-web", "https://example.test", "--format", "cbom", "--output", str(cbom_file)],
+            env=CLI_ENV,
+        )
+    assert res_file.exit_code == 1
+    assert res_file.stdout == ""
+    assert "Wrote cbom report" in res_file.stderr
+    written_cbom = json.loads(cbom_file.read_text(encoding="utf-8"))
+    assert written_cbom["bomFormat"] == "CycloneDX"
+    assert written_cbom["specVersion"] == "1.6"
+
+    with patch("cryptospec.cli.analyze_web_tls", return_value=mock_report):
+        res_json = runner.invoke(
+            app,
+            ["scan-web", "https://example.test", "-f", "json", "--no-fail"],
+            env=CLI_ENV,
+        )
+    assert res_json.exit_code == 0
+    assert "\x1b" not in res_json.stdout
+    assert ScanReport.model_validate_json(res_json.stdout).scan_type == "web"
+
+    with patch("cryptospec.cli.analyze_web_tls", return_value=mock_report):
+        res_prompt = runner.invoke(
+            app,
+            ["scan-web", "https://example.test", "-f", "prompt", "--no-fail"],
+            env=CLI_ENV,
+        )
+    assert res_prompt.exit_code == 0
+    assert "\x1b" not in res_prompt.stdout
+    assert "`CS-TLS-002`" in res_prompt.stdout
+
+
+def test_cli_scan_token_formats_and_output_file(tmp_path: Path) -> None:
+    """scan-token supports --format json/cbom/prompt and --output without leaking raw tokens."""
+    raw_token = "1717243200"
+
+    res_cbom = runner.invoke(
+        app,
+        ["scan-token", raw_token, "--format", "cbom"],
+        env=CLI_ENV,
+    )
+    assert res_cbom.exit_code == 1
+    assert "\x1b" not in res_cbom.stdout
+    assert raw_token not in res_cbom.stdout
+    cbom = json.loads(res_cbom.stdout)
+    assert cbom["bomFormat"] == "CycloneDX"
+    assert cbom["metadata"]["component"]["type"] == "data"
+
+    prompt_file = tmp_path / "token-fix.md"
+    res_prompt = runner.invoke(
+        app,
+        ["scan-token", raw_token, "-f", "prompt", "-o", str(prompt_file), "--no-fail"],
+        env=CLI_ENV,
+    )
+    assert res_prompt.exit_code == 0
+    assert res_prompt.stdout == ""
+    assert "Wrote prompt report" in res_prompt.stderr
+    content = prompt_file.read_text(encoding="utf-8")
+    assert raw_token not in content
+    assert "`CS-TOK-010`" in content
+
+    res_json = runner.invoke(
+        app,
+        ["scan-token", raw_token, "-f", "json", "--no-fail"],
+        env=CLI_ENV,
+    )
+    assert res_json.exit_code == 0
+    assert "\x1b" not in res_json.stdout
+    assert raw_token not in res_json.stdout
+    assert ScanReport.model_validate_json(res_json.stdout).scan_type == "token"
+
+
+def test_cli_output_file_terminal_and_safety_guards(tmp_path: Path) -> None:
+    """--output writes plain UTF-8 for terminal format and refuses symlinks or directories."""
+    safe_dir = REPO_ROOT / "fixtures" / "safe"
+
+    # Terminal format to --output strips ANSI codes
+    term_file = tmp_path / "report.txt"
+    res_term = runner.invoke(
+        app,
+        ["scan-code", str(safe_dir), "--format", "terminal", "--output", str(term_file)],
+        env=CLI_ENV,
+    )
+    assert res_term.exit_code == 0
+    assert res_term.stdout == ""
+    assert "Wrote terminal report" in res_term.stderr
+    term_text = term_file.read_text(encoding="utf-8")
+    assert "\x1b" not in term_text
+    assert "CryptoSpec Cryptography Audit" in term_text
+
+    # Symlink output path is rejected without overwriting target
+    victim = tmp_path / "victim.txt"
+    victim.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+    symlink_out = tmp_path / "out-link.json"
+    symlink_out.symlink_to(victim)
+
+    res_symlink = runner.invoke(
+        app,
+        ["scan-code", str(safe_dir), "--format", "json", "--output", str(symlink_out)],
+        env=CLI_ENV,
+    )
+    assert res_symlink.exit_code == 2
+    assert "symlink" in res_symlink.stderr.lower()
+    assert victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"
+
+    # Directory output path is rejected cleanly
+    out_dir = tmp_path / "existing_dir"
+    out_dir.mkdir()
+    res_dir = runner.invoke(
+        app,
+        ["scan-code", str(safe_dir), "--format", "json", "--output", str(out_dir)],
+        env=CLI_ENV,
+    )
+    assert res_dir.exit_code == 2
+    assert "directory" in res_dir.stderr.lower()
