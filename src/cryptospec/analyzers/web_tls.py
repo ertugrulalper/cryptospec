@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ipaddress
-import os
 import re
 import socket
 import ssl
@@ -343,13 +342,9 @@ def validate_public_host(host: str, port: int) -> list[str]:
 
 
 def _build_verified_ssl_context() -> ssl.SSLContext:
-    """Build a verified TLS client context using certifi unless CA env overrides are set."""
+    """Build a verified TLS client context preserving default/env CAs plus certifi roots."""
     context = ssl.create_default_context()
-    has_custom_ca_env = bool(
-        (os.environ.get("SSL_CERT_FILE") or "").strip()
-        or (os.environ.get("SSL_CERT_DIR") or "").strip()
-    )
-    if not has_custom_ca_env and hasattr(context, "load_verify_locations"):
+    if hasattr(context, "load_verify_locations"):
         context.load_verify_locations(cafile=certifi.where())
     return context
 
@@ -990,10 +985,13 @@ def _fetch_and_inspect_http(
     last_https_hsts: tuple[str, str | None] | None = None
     cookie_findings_by_name: dict[str, CryptoFinding] = {}
 
+    verify_tls: ssl.SSLContext | bool = (
+        _build_verified_ssl_context() if http_verify_tls else False
+    )
     with httpx.Client(
         timeout=timeout,
         follow_redirects=False,
-        verify=http_verify_tls,
+        verify=verify_tls,
         trust_env=allow_private_ips,
         headers={"User-Agent": f"CryptoSpec/{__version__} (Passive Security Audit)"},
     ) as client:

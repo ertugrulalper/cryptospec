@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from io import StringIO
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -158,7 +159,15 @@ class _FakeHTTPXClient:
         return None
 
     @contextmanager
-    def stream(self, method: str, url: str) -> Iterator[httpx.Response]:
+    def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        extensions: dict[str, str] | None = None,
+    ) -> Iterator[httpx.Response]:
+        _ = (headers, extensions)
         assert method == "GET"
         if self._captured_urls is not None:
             self._captured_urls.append(url)
@@ -949,7 +958,7 @@ def test_legacy_protocol_fallback_detects_tls10_when_supported() -> None:
         ),
         patch(
             "cryptospec.analyzers.web_tls.ssl.create_default_context",
-            side_effect=[strict_ctx, legacy_ctx],
+            side_effect=[strict_ctx, legacy_ctx, _FakeSSLContext()],
         ),
         patch(
             "cryptospec.analyzers.web_tls.httpx.Client",
@@ -1023,10 +1032,12 @@ def test_verified_ssl_context_loads_certifi_when_no_env_override(
 
 
 @pytest.mark.parametrize("env_var", ["SSL_CERT_FILE", "SSL_CERT_DIR"])
-def test_verified_ssl_context_respects_custom_ca_env_override(
+def test_verified_ssl_context_loads_certifi_additively_with_ca_env_override(
     monkeypatch: pytest.MonkeyPatch,
     env_var: str,
 ) -> None:
+    import certifi
+
     from cryptospec.analyzers.web_tls import _build_verified_ssl_context
 
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
@@ -1048,10 +1059,100 @@ def test_verified_ssl_context_respects_custom_ca_env_override(
     with patch(
         "cryptospec.analyzers.web_tls.ssl.create_default_context",
         return_value=_TrackingSSLContext(),
-    ):
+    ) as mock_create_default:
         _build_verified_ssl_context()
 
-    assert loaded_cafiles == []
+    mock_create_default.assert_called_once_with()
+    assert loaded_cafiles == [certifi.where()]
+
+    # Even with a broken/missing SSL_CERT_FILE or SSL_CERT_DIR, real context still loads certifi
+    real_ctx = _build_verified_ssl_context()
+    assert real_ctx.cert_store_stats()["x509_ca"] > 0
+
+
+def test_verified_ssl_context_preserves_valid_custom_ca_alongside_certifi(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import certifi
+
+    from cryptospec.analyzers.web_tls import _build_verified_ssl_context
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    certifi_only_ders = set(
+        ssl.create_default_context(cafile=certifi.where()).get_ca_certs(binary_form=True)
+    )
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Synthetic Test Root CA")])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(FIXED_NOW - timedelta(days=1))
+        .not_valid_after(FIXED_NOW + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(private_key=private_key, algorithm=hashes.SHA256())
+    )
+    ca_der = ca_cert.public_bytes(serialization.Encoding.DER)
+    ca_pem_path = tmp_path / "custom-ca.pem"
+    ca_pem_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca_pem_path))
+    combined_ders = set(_build_verified_ssl_context().get_ca_certs(binary_form=True))
+    assert ca_der in combined_ders
+    assert certifi_only_ders.issubset(combined_ders)
+
+
+def test_httpx_client_receives_verified_ssl_context_without_trust_env_proxies() -> None:
+    cert_der = _generate_test_cert_der(key_type="ec_p256")
+    captured_verify: list[Any] = []
+    captured_trust_env: list[bool] = []
+    sentinel_ctx = _FakeSSLContext(
+        fake_ssock=_FakeSSLSocket(
+            protocol="TLSv1.3",
+            cipher_tuple=("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256),
+            cert_der=cert_der,
+        )
+    )
+
+    def _dns_side_effect(host: str, port: int, **kwargs: Any) -> list[tuple[Any, ...]]:
+        _ = (host, kwargs)
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port))
+        ]
+
+    def _capture_client(**kwargs: Any) -> _FakeHTTPXClient:
+        captured_verify.append(kwargs.get("verify"))
+        captured_trust_env.append(bool(kwargs.get("trust_env", True)))
+        return _FakeHTTPXClient(
+            response=httpx.Response(
+                200,
+                headers={"Strict-Transport-Security": "max-age=31536000"},
+                request=httpx.Request("GET", "https://example.test/"),
+            )
+        )
+
+    with (
+        patch("cryptospec.analyzers.web_tls.socket.getaddrinfo", side_effect=_dns_side_effect),
+        patch(
+            "cryptospec.analyzers.web_tls.socket.create_connection",
+            return_value=_FakeRawSocket(),
+        ),
+        patch(
+            "cryptospec.analyzers.web_tls._build_verified_ssl_context",
+            return_value=sentinel_ctx,
+        ),
+        patch("cryptospec.analyzers.web_tls.httpx.Client", side_effect=_capture_client),
+    ):
+        report = analyze_web_tls("https://example.test/", now=FIXED_NOW, allow_private_ips=False)
+
+    assert report.errors == []
+    assert captured_verify == [sentinel_ctx]
+    assert captured_trust_env == [False]
 
 
 # ------------------------------------------------------------------
