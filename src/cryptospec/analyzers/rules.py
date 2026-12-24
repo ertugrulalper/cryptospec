@@ -21,8 +21,8 @@ LanguageCode = RuleDomain
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-_SAFE_PROMPT_TOKEN_RE = re.compile(r"^[A-Za-z0-9._/\-:+() ]{1,48}$")
-_SAFE_PROMPT_TARGET_RE = re.compile(r"^[A-Za-z0-9._:/\-]{1,120}$")
+_SAFE_PROMPT_TOKEN_RE = re.compile(r"^[A-Za-z0-9._\-+]{1,48}$")
+_SAFE_PROMPT_TARGET_RE = re.compile(r"^[A-Za-z0-9._:/\-\[\]]{1,120}$")
 _SAFE_PROMPT_PATH_RE = re.compile(r"[\x00-\x1f\x7f-\x9f`]+")
 
 

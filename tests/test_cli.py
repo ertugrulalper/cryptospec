@@ -200,9 +200,16 @@ def test_cli_scan_token_positional_stdin_and_masking() -> None:
     assert res_stdin.exit_code == 0
     assert "No cryptographic issues detected for inspected token" in res_stdin.output
     assert strong_token not in res_stdin.output
-    assert "9f4a2e...f6a1" in res_stdin.output
+    assert "9f4a...f6a1" in res_stdin.output
 
     # Dash '-' reads from stdin
     res_dash = runner.invoke(app, ["scan-token", "-"], input=f"{strong_token}\n", env=CLI_ENV)
     assert res_dash.exit_code == 0
     assert strong_token not in res_dash.output
+
+    # Oversized stdin input is bounded and rejected cleanly without leaking
+    oversized = "A" * 70_000
+    res_huge = runner.invoke(app, ["scan-token", "--stdin"], input=oversized, env=CLI_ENV)
+    assert res_huge.exit_code == 0
+    assert "exceeds maximum supported length" in res_huge.output
+    assert "<redacted>" in res_huge.output

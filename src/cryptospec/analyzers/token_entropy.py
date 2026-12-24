@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import math
 import re
@@ -31,13 +32,17 @@ from cryptospec.models import (
 MAX_JWT_LIFETIME_DAYS: int = 30
 MAX_JWT_LIFETIME_SECONDS: int = MAX_JWT_LIFETIME_DAYS * 86_400
 MAX_CLAIM_WALK_DEPTH: int = 8
+MAX_CLAIM_WALK_NODES: int = 500
+MAX_TOKEN_LENGTH: int = 65_536
 
-_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]*$")
+_BEARER_PREFIX_RE = re.compile(r"(?i)^bearer\s+")
+_BASE64URL_JOSE_PART_RE = re.compile(r"^[A-Za-z0-9_-]*={0,2}$")
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-([0-9a-fA-F])[0-9a-fA-F]{3}-"
     r"([0-9a-fA-F])[0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
 )
 _NIL_UUID = "00000000-0000-0000-0000-000000000000"
+_MAX_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
 
 _SYMMETRIC_JWS_ALGS: frozenset[str] = frozenset({"HS256", "HS384", "HS512"})
 _ASYMMETRIC_JWS_ALGS: frozenset[str] = frozenset(
@@ -66,6 +71,20 @@ _SAFE_JWE_ENC_ALGS: frozenset[str] = frozenset(
         "A256CBC-HS512",
     }
 )
+_SYMMETRIC_JWE_ALGS: frozenset[str] = frozenset(
+    {
+        "DIR",
+        "A128KW",
+        "A192KW",
+        "A256KW",
+        "A128GCMKW",
+        "A192GCMKW",
+        "A256GCMKW",
+        "PBES2-HS256+A128KW",
+        "PBES2-HS384+A192KW",
+        "PBES2-HS512+A256KW",
+    }
+)
 _ASYMMETRIC_JWE_ALGS: frozenset[str] = frozenset(
     {
         "RSA-OAEP",
@@ -78,7 +97,6 @@ _ASYMMETRIC_JWE_ALGS: frozenset[str] = frozenset(
         "ECDH-ES+A256KW",
     }
 )
-_WEAK_JWE_ALGS: frozenset[str] = frozenset({"RSA1_5", "NONE"})
 
 _SENSITIVE_CLAIM_EXACT: frozenset[str] = frozenset(
     {
@@ -172,25 +190,25 @@ class EntropyMetrics:
 
 
 def mask_token(token: str) -> str:
-    """Return a safely redacted display preview without exposing the full raw token."""
-    cleaned = token.strip()
-    if len(cleaned) <= 12:
+    """Return a safely redacted display preview without exposing short or raw tokens."""
+    sanitized = sanitize_display_text(token, max_length=min(len(token), MAX_TOKEN_LENGTH) + 1)
+    cleaned = sanitized.strip()
+    if len(cleaned) < 24:
         return "<redacted>"
-    prefix = sanitize_display_text(cleaned[:6], max_length=6)
-    suffix = sanitize_display_text(cleaned[-4:], max_length=4)
+    prefix = cleaned[:4]
+    suffix = cleaned[-4:]
     if not prefix or not suffix:
         return "<redacted>"
     return f"{prefix}...{suffix}"
 
 
 def _strip_bearer_prefix(raw_token: str) -> str:
-    """Strip an optional leading 'Bearer ' prefix from copied Authorization headers."""
-    stripped = raw_token.strip()
-    if len(stripped) > 7 and stripped[:7].lower() == "bearer ":
-        candidate = stripped[7:].strip()
-        if candidate:
-            return candidate
-    return stripped
+    """Strip an optional leading 'Bearer' prefix (including tabs/whitespace variants)."""
+    leading_stripped = raw_token.lstrip()
+    match = _BEARER_PREFIX_RE.match(leading_stripped)
+    if match is not None:
+        return leading_stripped[match.end() :].strip()
+    return leading_stripped.strip()
 
 
 def _classify_alphabet(token: str) -> tuple[str, int, int]:
@@ -199,6 +217,8 @@ def _classify_alphabet(token: str) -> tuple[str, int, int]:
         return "empty", 0, 0
 
     chars = set(token)
+    if any(c.isspace() for c in chars):
+        return "whitespace", 0, len(token)
     if all("0" <= c <= "9" for c in chars):
         return "numeric", 10, len(token)
     if all(c in "0123456789abcdef" for c in chars) or all(c in "0123456789ABCDEF" for c in chars):
@@ -207,15 +227,71 @@ def _classify_alphabet(token: str) -> tuple[str, int, int]:
         return "hex", 16, len(token)
     if all("a" <= c <= "z" for c in chars) or all("A" <= c <= "Z" for c in chars):
         return "alpha", 26, len(token)
-    if all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567=" for c in chars):
-        return "base32", 32, len(token.rstrip("="))
+    stripped_pad = token.rstrip("=")
+    pad_valid = "=" not in stripped_pad
+    if (
+        pad_valid
+        and stripped_pad
+        and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in stripped_pad)
+    ):
+        return "base32", 32, len(stripped_pad)
+    if all(("a" <= c <= "z" or "0" <= c <= "9") for c in chars) or all(
+        ("A" <= c <= "Z" or "0" <= c <= "9") for c in chars
+    ):
+        return "alphanumeric-single-case", 36, len(token)
+    # Single-case strings with '-' or '_' separators (e.g., kebab-case/snake_case prose)
+    # must not be misclassified as 64-character base64url.
+    if all(("a" <= c <= "z" or "0" <= c <= "9" or c in "-_") for c in chars) or all(
+        ("A" <= c <= "Z" or "0" <= c <= "9" or c in "-_") for c in chars
+    ):
+        non_sep = [c for c in token if c not in "-_"]
+        has_digits = any("0" <= c <= "9" for c in non_sep)
+        return "slug", (36 if has_digits else 26), len(non_sep)
     if all(c.isalnum() and c.isascii() for c in chars):
         return "alphanumeric", 62, len(token)
-    if all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=" for c in chars):
-        return "base64url", 64, len(token.rstrip("="))
-    if all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=" for c in chars):
-        return "base64", 64, len(token.rstrip("="))
-    return "ascii", 94, len(token)
+    if pad_valid and stripped_pad and all(
+        c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        for c in stripped_pad
+    ):
+        return "base64url", 64, len(stripped_pad)
+    if pad_valid and stripped_pad and all(
+        c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        for c in stripped_pad
+    ):
+        return "base64", 64, len(stripped_pad)
+    if all(33 <= ord(c) <= 126 for c in chars):
+        return "ascii", 94, len(token)
+    return "unicode", 94, len(token)
+
+
+def _expected_uniform_shannon(alphabet_size: int, sample_len: int) -> float:
+    """Compute exact finite-sample expected Shannon entropy (bits/char) for uniform i.i.d. draws."""
+    if alphabet_size <= 1 or sample_len <= 1:
+        return 0.0
+    if sample_len > 400:
+        return max(
+            0.0,
+            math.log2(alphabet_size) - (alphabet_size - 1) / (2.0 * sample_len * math.log(2.0)),
+        )
+    p = 1.0 / alphabet_size
+    q = 1.0 - p
+    log_p = math.log(p)
+    log_q = math.log(q)
+    lg_n1 = math.lgamma(sample_len + 1)
+    total = 0.0
+    for count in range(1, sample_len + 1):
+        log_prob = (
+            lg_n1
+            - math.lgamma(count + 1)
+            - math.lgamma(sample_len - count + 1)
+            + count * log_p
+            + (sample_len - count) * log_q
+        )
+        if log_prob > -50.0:
+            prob = math.exp(log_prob)
+            frac = count / sample_len
+            total -= prob * frac * math.log2(frac)
+    return alphabet_size * total
 
 
 def calculate_entropy(token: str) -> EntropyMetrics:
@@ -242,11 +318,10 @@ def calculate_entropy(token: str) -> EntropyMetrics:
         effective_bits = 0.0
     else:
         alphabet_capacity = effective_len * math.log2(alphabet_size)
-        # Expected distinct symbols in `effective_len` uniform draws from `alphabet_size`
-        miss_prob = ((alphabet_size - 1.0) / alphabet_size) ** effective_len
-        expected_distinct = alphabet_size * (1.0 - miss_prob)
-        expected_shannon = math.log2(max(expected_distinct, 1.0))
-        baseline = max(0.90 * expected_shannon, 0.5)
+        expected_shannon = _expected_uniform_shannon(alphabet_size, effective_len)
+        # 0.80 margin (~3.5+ sigma below exact finite-sample E[H]) eliminates false positives
+        # on genuine 128-bit CSPRNG hex/base64url draws while still penalizing skewed tokens.
+        baseline = max(0.80 * expected_shannon, 0.5)
         uniformity_ratio = min(1.0, shannon_per_char / baseline)
         effective_bits = alphabet_capacity * uniformity_ratio
 
@@ -260,15 +335,29 @@ def calculate_entropy(token: str) -> EntropyMetrics:
     )
 
 
+def _reject_json_constant(constant: str) -> Any:
+    """Reject non-RFC-8259 JSON constants (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"Non-standard JSON constant not allowed: {constant}")
+
+
 def _b64url_decode_json_dict(segment: str) -> dict[str, Any] | None:
     """Safely base64url-decode a JWT/JWE segment into a JSON object without verifying signatures."""
-    if not segment or not _BASE64URL_RE.match(segment):
+    if not segment or not _BASE64URL_JOSE_PART_RE.match(segment):
         return None
-    padding = "=" * ((4 - len(segment) % 4) % 4)
+    unpadded = segment.rstrip("=")
+    if not unpadded or len(unpadded) % 4 == 1:
+        return None
+    # If padding is present, ensure total length is a valid multiple of 4
+    if len(unpadded) != len(segment) and len(segment) % 4 != 0:
+        return None
+    padding = "=" * ((4 - len(unpadded) % 4) % 4)
     try:
-        decoded_bytes = base64.urlsafe_b64decode(segment + padding)
-        parsed = json.loads(decoded_bytes.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        decoded_bytes = base64.urlsafe_b64decode(unpadded + padding)
+        parsed = json.loads(
+            decoded_bytes.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None
     if not isinstance(parsed, dict):
         return None
@@ -295,18 +384,30 @@ def _find_sensitive_claim_keys(
     *,
     prefix: str = "",
     depth: int = 0,
+    visited: list[int] | None = None,
 ) -> list[str]:
     """Recursively locate sensitive claim key names in a JWT payload without returning values."""
     if depth > MAX_CLAIM_WALK_DEPTH:
         return []
+    counter = visited if visited is not None else [0]
     found: list[str] = []
     for raw_key, value in payload.items():
+        if counter[0] >= MAX_CLAIM_WALK_NODES:
+            break
+        counter[0] += 1
         key_str = str(raw_key)
         qualified = f"{prefix}.{key_str}" if prefix else key_str
         if _is_sensitive_claim_key(key_str):
             found.append(sanitize_display_text(qualified, max_length=48))
         elif isinstance(value, dict):
-            found.extend(_find_sensitive_claim_keys(value, prefix=qualified, depth=depth + 1))
+            found.extend(
+                _find_sensitive_claim_keys(
+                    value,
+                    prefix=qualified,
+                    depth=depth + 1,
+                    visited=counter,
+                )
+            )
     return found
 
 
@@ -367,42 +468,48 @@ def _audit_jwe(
     report: ScanReport,
 ) -> TokenMetadata:
     """Audit a 5-part JWE compact-serialization token cleanly without misparsing as JWS."""
-    raw_alg = str(header.get("alg", "")) if header.get("alg") is not None else ""
-    raw_enc = str(header.get("enc", "")) if header.get("enc") is not None else ""
-    safe_alg = sanitize_display_text(raw_alg, max_length=48) or "UNKNOWN"
-    safe_enc = sanitize_display_text(raw_enc, max_length=48) or "UNKNOWN"
-    alg_upper = safe_alg.upper()
-    enc_upper = safe_enc.upper()
+    raw_alg = header.get("alg")
+    raw_enc = header.get("enc")
+    safe_alg = sanitize_display_text(str(raw_alg), max_length=48) if raw_alg is not None else ""
+    safe_enc = sanitize_display_text(str(raw_enc), max_length=48) if raw_enc is not None else ""
+    alg_display = safe_alg or "UNKNOWN"
+    enc_display = safe_enc or "UNKNOWN"
+    alg_upper = alg_display.upper()
+    enc_upper = enc_display.upper()
 
-    header_keys = [sanitize_display_text(str(k), max_length=32) for k in header][:20]
+    header_keys = [
+        sanitize_display_text(str(k), max_length=32) for k in itertools.islice(header, 20)
+    ]
     header_loc = Location(target=masked, component="JWE Header")
 
     _inspect_jose_header_parameters(header, masked=masked, component="JWE Header", report=report)
 
-    if alg_upper in _WEAK_JWE_ALGS:
-        report.findings.append(
-            build_finding(
-                RuleKey.TOK_JWT_WEAK_ALG,
-                language="tok",
-                location=header_loc,
-                algorithm=safe_alg,
-            )
-        )
+    if alg_upper in _SYMMETRIC_JWE_ALGS:
+        pass
     elif alg_upper in _ASYMMETRIC_JWE_ALGS:
         report.findings.append(
             build_finding(
                 RuleKey.TOK_JWT_QUANTUM_VULNERABLE,
                 language="tok",
                 location=header_loc,
-                algorithm=safe_alg,
+                algorithm=alg_display,
                 context={"pqc_alternative": "NIST ML-KEM (FIPS 203)"},
+            )
+        )
+    else:
+        report.findings.append(
+            build_finding(
+                RuleKey.TOK_JWT_WEAK_ALG,
+                language="tok",
+                location=header_loc,
+                algorithm=alg_display,
             )
         )
 
     if enc_upper in _SAFE_JWE_ENC_ALGS:
         report.assets.append(
             CryptoAsset(
-                algorithm=f"JWE ({safe_enc})",
+                algorithm=f"JWE ({enc_display})",
                 category=CryptoCategory.JWT,
                 pqc_status=PQCStatus.SAFE,
                 location=header_loc,
@@ -415,7 +522,7 @@ def _audit_jwe(
                 RuleKey.TOK_JWT_WEAK_ALG,
                 language="tok",
                 location=header_loc,
-                algorithm=safe_enc,
+                algorithm=enc_display,
             )
         )
 
@@ -427,14 +534,14 @@ def _audit_jwe(
         total_shannon_bits=metrics.total_shannon_bits,
         alphabet_name=metrics.alphabet_name,
         effective_entropy_bits=metrics.effective_entropy_bits,
-        jwt_algorithm=f"{safe_alg}/{safe_enc}",
+        jwt_algorithm=f"{alg_display}/{enc_display}",
         jwt_header_keys=header_keys,
     )
 
 
 def _audit_jwt(
     header: dict[str, Any],
-    payload: dict[str, Any],
+    payload: dict[str, Any] | None,
     *,
     signature_present: bool,
     masked: str,
@@ -447,8 +554,14 @@ def _audit_jwt(
     alg_str = sanitize_display_text(str(raw_alg), max_length=48) if raw_alg is not None else ""
     alg_upper = alg_str.upper()
 
-    header_keys = [sanitize_display_text(str(k), max_length=32) for k in header][:20]
-    claim_keys = [sanitize_display_text(str(k), max_length=32) for k in payload][:30]
+    header_keys = [
+        sanitize_display_text(str(k), max_length=32) for k in itertools.islice(header, 20)
+    ]
+    claim_keys = (
+        [sanitize_display_text(str(k), max_length=32) for k in itertools.islice(payload, 30)]
+        if payload is not None
+        else []
+    )
 
     header_loc = Location(target=masked, component="JWT Header")
     payload_loc = Location(target=masked, component="JWT Payload")
@@ -497,13 +610,35 @@ def _audit_jwt(
     # 2. Dangerous header parameters (jku, x5u, jwk, traversal kid)
     _inspect_jose_header_parameters(header, masked=masked, component="JWT Header", report=report)
 
+    if payload is None:
+        report.errors.append(
+            "JWS payload is not a valid UTF-8 JSON object; audited header only and skipped "
+            "payload claim checks."
+        )
+        return TokenMetadata(
+            masked_token=masked,
+            token_type="JWS",
+            length=metrics.length,
+            shannon_bits_per_char=metrics.shannon_bits_per_char,
+            total_shannon_bits=metrics.total_shannon_bits,
+            alphabet_name=metrics.alphabet_name,
+            effective_entropy_bits=metrics.effective_entropy_bits,
+            jwt_algorithm=alg_str or "none",
+            jwt_header_keys=header_keys,
+        )
+
     # 3. Expiration (`exp`) and lifetime (`exp - iat`) checks
     exp_raw = payload.get("exp")
     iat_raw = payload.get("iat")
     expires_at_iso: str | None = None
     now_ts = now.timestamp()
 
-    if not isinstance(exp_raw, (int, float)) or isinstance(exp_raw, bool):
+    exp_is_valid_num = (
+        isinstance(exp_raw, (int, float))
+        and not isinstance(exp_raw, bool)
+        and math.isfinite(exp_raw)
+    )
+    if not exp_is_valid_num:
         report.findings.append(
             build_finding(
                 RuleKey.TOK_JWT_MISSING_EXP,
@@ -513,6 +648,7 @@ def _audit_jwt(
             )
         )
     else:
+        assert isinstance(exp_raw, (int, float))
         expires_at_iso = _format_unix_timestamp(exp_raw)
         if exp_raw < now_ts:
             report.findings.append(
@@ -526,12 +662,22 @@ def _audit_jwt(
             )
 
         lifetime_seconds: float | None = None
-        if isinstance(iat_raw, (int, float)) and not isinstance(iat_raw, bool):
+        iat_is_valid_num = (
+            isinstance(iat_raw, (int, float))
+            and not isinstance(iat_raw, bool)
+            and math.isfinite(iat_raw)
+        )
+        if iat_is_valid_num:
+            assert isinstance(iat_raw, (int, float))
             lifetime_seconds = float(exp_raw) - float(iat_raw)
         elif exp_raw > now_ts:
             lifetime_seconds = float(exp_raw) - now_ts
 
-        if lifetime_seconds is not None and lifetime_seconds > MAX_JWT_LIFETIME_SECONDS:
+        if (
+            lifetime_seconds is not None
+            and math.isfinite(lifetime_seconds)
+            and lifetime_seconds > MAX_JWT_LIFETIME_SECONDS
+        ):
             lifetime_days = max(MAX_JWT_LIFETIME_DAYS + 1, round(lifetime_seconds / 86_400))
             report.findings.append(
                 build_finding(
@@ -631,11 +777,41 @@ def _audit_opaque_token(
     loc = Location(target=masked, component="Opaque Token")
     token_type = "Opaque"
 
-    # 1. Canonical hyphenated UUID detection (avoids false positives on random 32-hex tokens)
+    # 0. Reject internal whitespace (prose, pasted multi-line input, or malformed token)
+    if any(ch.isspace() for ch in token):
+        report.errors.append(
+            "Token contains internal whitespace; ensure you did not paste prose or multiple values."
+        )
+        report.findings.append(
+            build_finding(
+                RuleKey.TOK_PREDICTABLE_PATTERN,
+                language="tok",
+                location=loc,
+                algorithm="Whitespace Token",
+                severity=Severity.HIGH,
+                context={
+                    "pattern_detail": (
+                        "internal whitespace indicates formatted text or non-uniform token "
+                        "encoding rather than a CSPRNG secret"
+                    )
+                },
+            )
+        )
+        return _build_opaque_metadata(masked, "Malformed / Whitespace", metrics)
+
+    # 1. Canonical hyphenated UUID detection (handles all RFC 4122 / RFC 9562 versions explicitly)
     uuid_match = _UUID_RE.match(token)
     if uuid_match is not None:
-        if token.lower() == _NIL_UUID:
-            token_type = "UUID (Nil)"
+        lowered_uuid = token.lower()
+        uuid_metrics = EntropyMetrics(
+            length=metrics.length,
+            shannon_bits_per_char=metrics.shannon_bits_per_char,
+            total_shannon_bits=metrics.total_shannon_bits,
+            alphabet_name="uuid",
+            alphabet_size=16,
+            effective_entropy_bits=0.0,
+        )
+        if lowered_uuid == _NIL_UUID:
             report.findings.append(
                 build_finding(
                     RuleKey.TOK_PREDICTABLE_PATTERN,
@@ -646,12 +822,24 @@ def _audit_opaque_token(
                     context={"pattern_detail": "all-zero nil UUID has 0 bits of entropy"},
                 )
             )
-            return _build_opaque_metadata(masked, token_type, metrics)
+            return _build_opaque_metadata(masked, "UUID (Nil)", uuid_metrics)
+
+        if lowered_uuid == _MAX_UUID:
+            report.findings.append(
+                build_finding(
+                    RuleKey.TOK_PREDICTABLE_PATTERN,
+                    language="tok",
+                    location=loc,
+                    algorithm="Max UUID",
+                    severity=Severity.CRITICAL,
+                    context={"pattern_detail": "all-ones max UUID has 0 bits of entropy"},
+                )
+            )
+            return _build_opaque_metadata(masked, "UUID (Max)", uuid_metrics)
 
         version_nibble = uuid_match.group(1).lower()
         variant_nibble = uuid_match.group(2).lower()
         if version_nibble == "1":
-            token_type = "UUIDv1"
             report.findings.append(
                 build_finding(
                     RuleKey.TOK_UUIDV1,
@@ -660,10 +848,83 @@ def _audit_opaque_token(
                     algorithm="UUIDv1",
                 )
             )
-            return _build_opaque_metadata(masked, token_type, metrics)
+            return _build_opaque_metadata(masked, "UUIDv1", uuid_metrics)
+
+        if version_nibble in {"2", "6"}:
+            ver_label = f"UUIDv{version_nibble}"
+            detail = (
+                "time-based UUIDv6 reorders UUIDv1 timestamp and node fields, remaining "
+                "predictable and leaking creation time"
+                if version_nibble == "6"
+                else "DCE Security UUIDv2 embeds creation timestamp and local POSIX UID/GID"
+            )
+            report.findings.append(
+                build_finding(
+                    RuleKey.TOK_PREDICTABLE_PATTERN,
+                    language="tok",
+                    location=loc,
+                    algorithm=ver_label,
+                    severity=Severity.HIGH,
+                    context={"pattern_detail": detail},
+                )
+            )
+            return _build_opaque_metadata(masked, ver_label, uuid_metrics)
+
+        if version_nibble in {"3", "5"}:
+            ver_label = f"UUIDv{version_nibble}"
+            hash_name = "MD5" if version_nibble == "3" else "SHA-1"
+            report.findings.append(
+                build_finding(
+                    RuleKey.TOK_PREDICTABLE_PATTERN,
+                    language="tok",
+                    location=loc,
+                    algorithm=f"{ver_label} ({hash_name})",
+                    severity=Severity.HIGH,
+                    context={
+                        "pattern_detail": (
+                            f"deterministic {hash_name} name-based {ver_label} is reproducible "
+                            "from namespace and input name rather than CSPRNG randomness"
+                        )
+                    },
+                )
+            )
+            return _build_opaque_metadata(masked, ver_label, uuid_metrics)
+
+        if version_nibble == "7":
+            v7_metrics = EntropyMetrics(
+                length=metrics.length,
+                shannon_bits_per_char=metrics.shannon_bits_per_char,
+                total_shannon_bits=metrics.total_shannon_bits,
+                alphabet_name="uuid",
+                alphabet_size=16,
+                effective_entropy_bits=74.0,
+            )
+            report.findings.append(
+                build_finding(
+                    RuleKey.TOK_PREDICTABLE_PATTERN,
+                    language="tok",
+                    location=loc,
+                    algorithm="UUIDv7",
+                    severity=Severity.HIGH,
+                    context={
+                        "pattern_detail": (
+                            "UUIDv7 embeds a 48-bit Unix millisecond timestamp and provides only "
+                            "74 bits of randomness (below the 128-bit security token baseline)"
+                        )
+                    },
+                )
+            )
+            return _build_opaque_metadata(masked, "UUIDv7", v7_metrics)
 
         if version_nibble == "4" and variant_nibble in {"8", "9", "a", "b"}:
-            token_type = "UUIDv4"
+            v4_metrics = EntropyMetrics(
+                length=metrics.length,
+                shannon_bits_per_char=metrics.shannon_bits_per_char,
+                total_shannon_bits=metrics.total_shannon_bits,
+                alphabet_name="uuid",
+                alphabet_size=16,
+                effective_entropy_bits=122.0,
+            )
             report.assets.append(
                 CryptoAsset(
                     algorithm="UUIDv4 (122-bit CSPRNG)",
@@ -673,7 +934,36 @@ def _audit_opaque_token(
                     primitive="csprng-token",
                 )
             )
-            return _build_opaque_metadata(masked, token_type, metrics)
+            return _build_opaque_metadata(masked, "UUIDv4", v4_metrics)
+
+        # Custom UUIDv8 or non-standard variant: never inflate hyphens to 64-char base64url
+        hex_only = lowered_uuid.replace("-", "")
+        hex_metrics = calculate_entropy(hex_only)
+        capped_bits = min(hex_metrics.effective_entropy_bits, 122.0)
+        custom_metrics = EntropyMetrics(
+            length=metrics.length,
+            shannon_bits_per_char=hex_metrics.shannon_bits_per_char,
+            total_shannon_bits=hex_metrics.total_shannon_bits,
+            alphabet_name="uuid",
+            alphabet_size=16,
+            effective_entropy_bits=round(capped_bits, 2),
+        )
+        report.findings.append(
+            build_finding(
+                RuleKey.TOK_LOW_ENTROPY,
+                language="tok",
+                location=loc,
+                algorithm=f"UUID (v{version_nibble})",
+                severity=Severity.MEDIUM if capped_bits >= 96.0 else Severity.HIGH,
+                context={
+                    "effective_bits": f"{capped_bits:.1f}",
+                    "shannon_total": f"{hex_metrics.total_shannon_bits:.1f}",
+                    "length": str(metrics.length),
+                    "alphabet": "uuid",
+                },
+            )
+        )
+        return _build_opaque_metadata(masked, f"UUIDv{version_nibble}", custom_metrics)
 
     # 2. Raw Unix timestamp detection
     ts_precision = _is_raw_unix_timestamp(token)
@@ -766,6 +1056,13 @@ def _build_opaque_metadata(
 
 def analyze_token(raw_token: str, *, now: datetime | None = None) -> ScanReport:
     """Passively audit a JWT, JWE, or opaque security token without brute-forcing or leaking it."""
+    if len(raw_token) > MAX_TOKEN_LENGTH:
+        report = ScanReport(target="<redacted>", scan_type="token")
+        report.errors.append(
+            f"Token input exceeds maximum supported length ({MAX_TOKEN_LENGTH} characters)."
+        )
+        return report
+
     token = _strip_bearer_prefix(raw_token)
     masked = mask_token(token)
     report = ScanReport(target=masked, scan_type="token")
@@ -774,14 +1071,20 @@ def analyze_token(raw_token: str, *, now: datetime | None = None) -> ScanReport:
         report.errors.append("Empty token input provided.")
         return report
 
-    current_time = now or datetime.now(UTC)
+    if now is None:
+        current_time = datetime.now(UTC)
+    elif now.tzinfo is None:
+        current_time = now.replace(tzinfo=UTC)
+    else:
+        current_time = now.astimezone(UTC)
+
     metrics = calculate_entropy(token)
     parts = token.split(".")
 
-    # 1. Detect 5-part JWE compact serialization
-    if len(parts) == 5 and all(_BASE64URL_RE.match(part) for part in parts):
+    # 1. Detect 5-part JWE compact serialization (allowing optional '=' padding)
+    if len(parts) == 5 and all(_BASE64URL_JOSE_PART_RE.match(part) for part in parts):
         jwe_header = _b64url_decode_json_dict(parts[0])
-        if jwe_header is not None and "enc" in jwe_header:
+        if jwe_header is not None and ("enc" in jwe_header or "alg" in jwe_header):
             report.token_metadata = _audit_jwe(
                 jwe_header,
                 masked=masked,
@@ -790,16 +1093,16 @@ def analyze_token(raw_token: str, *, now: datetime | None = None) -> ScanReport:
             )
             return report
 
-    # 2. Detect 3-part JWS or 2-part unsecured JWT
+    # 2. Detect 3-part JWS or 2-part unsecured JWT (audit header even if payload is non-JSON)
     if len(parts) in (2, 3):
         jwt_header = _b64url_decode_json_dict(parts[0])
-        jwt_payload = _b64url_decode_json_dict(parts[1])
         is_jose_header = jwt_header is not None and bool(
             set(jwt_header.keys()) & {"alg", "typ", "kid", "jku", "x5u", "jwk"}
         )
-        sig_valid_b64 = len(parts) == 2 or bool(_BASE64URL_RE.match(parts[2]))
-        if is_jose_header and jwt_header is not None and jwt_payload is not None and sig_valid_b64:
-            signature_present = len(parts) == 3 and len(parts[2]) > 0
+        sig_valid_b64 = len(parts) == 2 or bool(_BASE64URL_JOSE_PART_RE.match(parts[2]))
+        if is_jose_header and jwt_header is not None and sig_valid_b64:
+            jwt_payload = _b64url_decode_json_dict(parts[1])
+            signature_present = len(parts) == 3 and len(parts[2].rstrip("=")) > 0
             report.token_metadata = _audit_jwt(
                 jwt_header,
                 jwt_payload,

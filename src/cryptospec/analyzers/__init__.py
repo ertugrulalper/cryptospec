@@ -21,6 +21,7 @@ from cryptospec.analyzers.rules import (
     sanitize_display_text,
 )
 from cryptospec.analyzers.token_entropy import (
+    MAX_TOKEN_LENGTH,
     EntropyMetrics,
     analyze_token,
     calculate_entropy,
@@ -42,6 +43,7 @@ __all__ = [
     "DEFAULT_IGNORED_FILE_SUFFIXES",
     "DEFAULT_MAX_FILE_BYTES",
     "DEFAULT_WEB_TIMEOUT",
+    "MAX_TOKEN_LENGTH",
     "RULE_REGISTRY",
     "CipherAssessment",
     "CodeAnalyzer",

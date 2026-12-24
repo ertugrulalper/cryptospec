@@ -82,6 +82,7 @@ class TLSMetadata(BaseModel):
     http_status: int | None = None
     hsts_header: str | None = None
     cookies_inspected: int = 0
+    redirect_note: str | None = None
 
 
 class TokenMetadata(BaseModel):

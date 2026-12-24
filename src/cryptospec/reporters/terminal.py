@@ -111,6 +111,8 @@ def _render_tls_metadata_panel(meta: TLSMetadata, out: Console) -> None:
         f"[bold]HSTS:[/bold] {hsts_display}   "
         f"[bold]Cookies Inspected:[/bold] {meta.cookies_inspected}"
     )
+    if meta.redirect_note:
+        lines.append(f"[bold]Redirect:[/bold] {escape(meta.redirect_note)}")
 
     out.print(
         Panel(

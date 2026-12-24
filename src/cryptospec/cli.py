@@ -11,6 +11,7 @@ import typer
 from cryptospec import __version__
 from cryptospec.analyzers import (
     DEFAULT_WEB_TIMEOUT,
+    MAX_TOKEN_LENGTH,
     CodeAnalyzer,
     JsTsASTAnalyzer,
     PythonASTAnalyzer,
@@ -136,11 +137,11 @@ def scan_token(
 ) -> None:
     """Passively inspect a JWT/JWE or opaque token for structural flaws and entropy."""
     if stdin or token == "-":
-        raw_token = sys.stdin.read()
+        raw_token = sys.stdin.read(MAX_TOKEN_LENGTH + 1)
     elif token is not None:
         raw_token = token
     elif not sys.stdin.isatty():
-        raw_token = sys.stdin.read()
+        raw_token = sys.stdin.read(MAX_TOKEN_LENGTH + 1)
     else:
         typer.echo(
             "Error: Provide a token argument, pass '-', or use --stdin to pipe a token.",

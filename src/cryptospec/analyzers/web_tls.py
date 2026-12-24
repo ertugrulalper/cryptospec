@@ -5,13 +5,16 @@ from __future__ import annotations
 import re
 import socket
 import ssl
+import warnings
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
+from cryptography.utils import CryptographyDeprecationWarning
 
 from cryptospec import __version__
 from cryptospec.analyzers.base import is_weak_ecc_curve, tokenize_identifier
@@ -24,6 +27,7 @@ from cryptospec.analyzers.rules import (
 from cryptospec.models import (
     CryptoAsset,
     CryptoCategory,
+    CryptoFinding,
     Location,
     PQCStatus,
     ScanReport,
@@ -63,6 +67,15 @@ _AUTH_COOKIE_KEYWORDS: frozenset[str] = frozenset(
 
 _HSTS_MAX_AGE_RE = re.compile(r"(?:^|;)\s*max-age\s*=\s*\"?(\d+)\"?", re.IGNORECASE)
 _CIPHER_SPLIT_RE = re.compile(r"[-_]+")
+_EMBEDDED_URL_RE = re.compile(r"(?i)\bhttps?://[^\s'\"<>]+")
+_REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+_SEVERITY_RANK: dict[Severity, int] = {
+    Severity.CRITICAL: 0,
+    Severity.HIGH: 1,
+    Severity.MEDIUM: 2,
+    Severity.LOW: 3,
+    Severity.INFO: 4,
+}
 
 
 @dataclass(frozen=True)
@@ -103,6 +116,36 @@ def _build_safe_target(scheme: str, host: str, port: int) -> str:
     if ":" in safe_host and not safe_host.startswith("["):
         safe_host = f"[{safe_host}]"
     return f"{scheme}://{safe_host}:{port}"
+
+
+def _redact_url_for_display(raw_url: str) -> str:
+    """Strip userinfo credentials, query strings, and fragments from a URL string safely."""
+    stripped = raw_url.strip()
+    if not stripped:
+        return "<empty>"
+    # Drop query and fragment first so tokens in query strings never leak
+    no_fragment = stripped.split("#", 1)[0]
+    no_query = no_fragment.split("?", 1)[0]
+    if "://" in no_query:
+        scheme_part, rest = no_query.split("://", 1)
+        if "/" in rest:
+            authority, path_part = rest.split("/", 1)
+            path_suffix = f"/{path_part}"
+        else:
+            authority = rest
+            path_suffix = ""
+        if "@" in authority:
+            authority = authority.rsplit("@", 1)[1]
+        redacted = f"{scheme_part}://{authority}{path_suffix}"
+    else:
+        redacted = no_query
+    return sanitize_display_text(redacted, max_length=160) or "<empty>"
+
+
+def _redact_error_message(message: str) -> str:
+    """Redact credentials and query strings from any URLs embedded in exception messages."""
+    redacted = _EMBEDDED_URL_RE.sub(lambda m: _redact_url_for_display(m.group(0)), message)
+    return sanitize_display_text(redacted, max_length=160)
 
 
 def _parse_and_validate_url(url: str) -> tuple[str, str, int, str]:
@@ -159,12 +202,27 @@ def _is_cert_verification_error(exc: ssl.SSLError) -> bool:
     return any(marker in reason or marker in msg for marker in markers)
 
 
+def _is_protocol_version_error(exc: ssl.SSLError) -> bool:
+    """Return True if an ssl.SSLError indicates a legacy/unsupported TLS protocol version."""
+    reason = str(getattr(exc, "reason", "") or "").upper()
+    msg = str(exc).upper()
+    markers = (
+        "UNSUPPORTED_PROTOCOL",
+        "VERSION_TOO_LOW",
+        "NO_PROTOCOLS_AVAILABLE",
+        "TLSV1_ALERT_PROTOCOL_VERSION",
+        "INAPPROPRIATE_FALLBACK",
+    )
+    return any(marker in reason or marker in msg for marker in markers)
+
+
 def _perform_tls_handshake(
     host: str,
     port: int,
     *,
     timeout: float,
     verify: bool,
+    allow_legacy_protocol: bool = False,
 ) -> tuple[str | None, str | None, int | None, bytes | None]:
     """Perform a single passive TLS handshake and extract protocol, cipher, and leaf cert DER."""
     if verify:
@@ -173,6 +231,11 @@ def _perform_tls_handshake(
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
+
+    if allow_legacy_protocol:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            context.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
 
     with (
         socket.create_connection((host, port), timeout=timeout) as sock,
@@ -191,7 +254,7 @@ def probe_tls_endpoint(
     port: int,
     timeout: float = DEFAULT_WEB_TIMEOUT,
 ) -> TLSHandshakeResult:
-    """Passively handshake with a TLS endpoint, falling back unverified only to read metadata."""
+    """Passively handshake with a TLS endpoint, falling back only to read metadata passively."""
     try:
         proto, cipher_name, cipher_bits, cert_der = _perform_tls_handshake(
             host,
@@ -208,27 +271,73 @@ def probe_tls_endpoint(
             verification_error=None,
         )
     except ssl.SSLError as exc:
-        if not _is_cert_verification_error(exc):
-            raise
-        verify_err = sanitize_display_text(
-            getattr(exc, "verify_message", None) or str(exc),
-            max_length=200,
-        )
-        # Fallback passive read solely to inspect peer TLS protocol, cipher, and cert metadata
-        proto, cipher_name, cipher_bits, cert_der = _perform_tls_handshake(
-            host,
-            port,
-            timeout=timeout,
-            verify=False,
-        )
-        return TLSHandshakeResult(
-            protocol_version=proto,
-            cipher_name=cipher_name,
-            cipher_bits=cipher_bits,
-            cert_der=cert_der,
-            cert_verified=False,
-            verification_error=verify_err or "Certificate verification failed",
-        )
+        if _is_cert_verification_error(exc):
+            verify_err = sanitize_display_text(
+                getattr(exc, "verify_message", None) or str(exc),
+                max_length=200,
+            )
+            # Fallback passive read solely to inspect peer TLS protocol, cipher, and cert metadata
+            proto, cipher_name, cipher_bits, cert_der = _perform_tls_handshake(
+                host,
+                port,
+                timeout=timeout,
+                verify=False,
+            )
+            return TLSHandshakeResult(
+                protocol_version=proto,
+                cipher_name=cipher_name,
+                cipher_bits=cipher_bits,
+                cert_der=cert_der,
+                cert_verified=False,
+                verification_error=verify_err or "Certificate verification failed",
+            )
+
+        if _is_protocol_version_error(exc):
+            # Best-effort passive fallback for legacy TLS 1.0/1.1 servers on environments
+            # whose OpenSSL policy permits lowered minimum_version.
+            try:
+                proto, cipher_name, cipher_bits, cert_der = _perform_tls_handshake(
+                    host,
+                    port,
+                    timeout=timeout,
+                    verify=True,
+                    allow_legacy_protocol=True,
+                )
+                return TLSHandshakeResult(
+                    protocol_version=proto,
+                    cipher_name=cipher_name,
+                    cipher_bits=cipher_bits,
+                    cert_der=cert_der,
+                    cert_verified=True,
+                    verification_error=None,
+                )
+            except ssl.SSLError as legacy_exc:
+                if _is_cert_verification_error(legacy_exc):
+                    verify_err = sanitize_display_text(
+                        getattr(legacy_exc, "verify_message", None) or str(legacy_exc),
+                        max_length=200,
+                    )
+                    try:
+                        proto, cipher_name, cipher_bits, cert_der = _perform_tls_handshake(
+                            host,
+                            port,
+                            timeout=timeout,
+                            verify=False,
+                            allow_legacy_protocol=True,
+                        )
+                        return TLSHandshakeResult(
+                            protocol_version=proto,
+                            cipher_name=cipher_name,
+                            cipher_bits=cipher_bits,
+                            cert_der=cert_der,
+                            cert_verified=False,
+                            verification_error=verify_err or "Certificate verification failed",
+                        )
+                    except (ssl.SSLError, ValueError, OSError):
+                        pass
+            except (ValueError, OSError):
+                pass
+        raise
 
 
 def classify_cipher_suite(
@@ -280,10 +389,12 @@ def classify_cipher_suite(
     else:
         has_pfs = bool(token_set & {"ECDHE", "DHE", "EDH"})
 
+    is_ccm8 = "CCM8" in token_set or "CCM_8" in upper or "CCM-8" in upper
     is_modern_aead = (
         weak_reason is None
         and has_pfs
-        and bool(token_set & {"GCM", "POLY1305", "CHACHA20"})
+        and bool(token_set & {"GCM", "CCM", "POLY1305", "CHACHA20"})
+        and not is_ccm8
     )
     return CipherAssessment(
         weak_reason=weak_reason,
@@ -421,7 +532,10 @@ def _inspect_certificate(
         or cert.signature_algorithm_oid.dotted_string
     )
     sig_oid_name = sanitize_display_text(raw_oid_name, max_length=64)
-    sig_hash = cert.signature_hash_algorithm
+    try:
+        sig_hash = cert.signature_hash_algorithm
+    except UnsupportedAlgorithm:
+        sig_hash = None
     sig_hash_name = sig_hash.name.lower() if sig_hash is not None else ""
     metadata.cert_signature_algorithm = sig_oid_name
 
@@ -438,8 +552,21 @@ def _inspect_certificate(
             )
         )
 
-    # Public key inspection (check RSA/EC/EdDSA before DSA to avoid deprecation warnings)
-    pub_key = cert.public_key()
+    # Public key inspection (suppress cryptography deprecation warnings on legacy DSA certs)
+    dsa_key_size: int | None = None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", CryptographyDeprecationWarning)
+            pub_key = cert.public_key()
+            if isinstance(pub_key, dsa.DSAPublicKey):
+                dsa_key_size = pub_key.key_size
+    except (UnsupportedAlgorithm, ValueError) as exc:
+        report.errors.append(
+            f"Unsupported X.509 public key algorithm on {target}: "
+            f"{sanitize_display_text(str(exc), max_length=160)}"
+        )
+        return
+
     if isinstance(pub_key, rsa.RSAPublicKey):
         key_size = pub_key.key_size
         alg_label = f"RSA-{key_size}"
@@ -505,11 +632,10 @@ def _inspect_certificate(
                 context={"pqc_alternative": "NIST ML-DSA (FIPS 204)"},
             )
         )
-    elif isinstance(pub_key, dsa.DSAPublicKey):
-        key_size = pub_key.key_size
-        alg_label = f"DSA-{key_size}"
+    elif dsa_key_size is not None:
+        alg_label = f"DSA-{dsa_key_size}"
         metadata.cert_key_type = "DSA"
-        metadata.cert_key_bits = key_size
+        metadata.cert_key_bits = dsa_key_size
         report.findings.append(
             build_finding(
                 RuleKey.TLS_CERT_WEAK_KEY,
@@ -521,74 +647,67 @@ def _inspect_certificate(
         )
 
 
-def _inspect_http_response(
-    response: httpx.Response,
+def _inspect_hsts_header(
+    hsts_raw: str | None,
     *,
-    scheme: str,
     target: str,
     report: ScanReport,
     metadata: TLSMetadata,
 ) -> None:
-    """Passively inspect HSTS and Set-Cookie headers on an HTTP response."""
-    metadata.http_status = response.status_code
-
-    # HSTS inspection (RFC 6797: only applicable on HTTPS)
-    if scheme == "https":
-        hsts_raw = response.headers.get("strict-transport-security")
-        hsts_loc = Location(target=target, component="Header: Strict-Transport-Security")
-        if not hsts_raw or not hsts_raw.strip():
-            report.findings.append(
-                build_finding(
-                    RuleKey.TLS_MISSING_HSTS,
-                    language="tls",
-                    location=hsts_loc,
-                    algorithm="HSTS",
-                )
+    """Passively inspect Strict-Transport-Security on an HTTPS response."""
+    hsts_loc = Location(target=target, component="Header: Strict-Transport-Security")
+    if not hsts_raw or not hsts_raw.strip():
+        report.findings.append(
+            build_finding(
+                RuleKey.TLS_MISSING_HSTS,
+                language="tls",
+                location=hsts_loc,
+                algorithm="HSTS",
             )
-        else:
-            sanitized_hsts = sanitize_display_text(hsts_raw, max_length=120)
-            metadata.hsts_header = sanitized_hsts
-            match = _HSTS_MAX_AGE_RE.search(hsts_raw)
-            if match is None:
-                report.findings.append(
-                    build_finding(
-                        RuleKey.TLS_WEAK_HSTS,
-                        language="tls",
-                        location=hsts_loc,
-                        algorithm="HSTS",
-                        context={"hsts_detail": "no valid `max-age` directive"},
-                    )
-                )
-            else:
-                max_age = int(match.group(1))
-                if max_age < HSTS_MIN_MAX_AGE:
-                    report.findings.append(
-                        build_finding(
-                            RuleKey.TLS_WEAK_HSTS,
-                            language="tls",
-                            location=hsts_loc,
-                            algorithm="HSTS",
-                            context={"hsts_detail": f"`max-age={max_age}` seconds"},
-                        )
-                    )
+        )
+        return
 
-    # Set-Cookie inspection across final response (and any redirect history)
-    raw_cookies: list[str] = []
-    history = getattr(response, "history", None)
-    if history:
-        for hist_resp in history:
-            raw_cookies.extend(hist_resp.headers.get_list("set-cookie"))
-    raw_cookies.extend(response.headers.get_list("set-cookie"))
+    sanitized_hsts = sanitize_display_text(hsts_raw, max_length=120)
+    metadata.hsts_header = sanitized_hsts
+    match = _HSTS_MAX_AGE_RE.search(hsts_raw)
+    if match is None:
+        report.findings.append(
+            build_finding(
+                RuleKey.TLS_WEAK_HSTS,
+                language="tls",
+                location=hsts_loc,
+                algorithm="HSTS",
+                context={"hsts_detail": "no valid `max-age` directive"},
+            )
+        )
+        return
 
-    seen_cookies: set[str] = set()
+    max_age = int(match.group(1))
+    if max_age < HSTS_MIN_MAX_AGE:
+        report.findings.append(
+            build_finding(
+                RuleKey.TLS_WEAK_HSTS,
+                language="tls",
+                location=hsts_loc,
+                algorithm="HSTS",
+                context={"hsts_detail": f"`max-age={max_age}` seconds"},
+            )
+        )
+
+
+def _inspect_set_cookie_headers(
+    raw_cookies: list[str],
+    *,
+    scheme: str,
+    target: str,
+    metadata: TLSMetadata,
+    findings_by_name: dict[str, CryptoFinding],
+) -> None:
+    """Inspect Set-Cookie headers for a single HTTP hop without masking later insecure cookies."""
     for raw_cookie in raw_cookies:
         parsed = parse_set_cookie_header(raw_cookie)
         if parsed is None:
             continue
-        dedup_key = parsed.name.lower()
-        if dedup_key in seen_cookies:
-            continue
-        seen_cookies.add(dedup_key)
         metadata.cookies_inspected += 1
 
         is_auth = _is_auth_cookie_name(parsed.name)
@@ -640,21 +759,136 @@ def _inspect_http_response(
             if is_auth
             else "Hardening cookie attributes reduces accidental exposure over networks or XSS."
         )
-        report.findings.append(
-            build_finding(
-                RuleKey.TLS_INSECURE_COOKIE,
-                language="tls",
-                location=Location(target=target, component=f"Set-Cookie: {parsed.name}"),
-                algorithm="Set-Cookie",
-                severity=severity,
-                cwe_id=cwe_id,
-                context={
-                    "cookie_label": cookie_label,
-                    "cookie_issues": ", ".join(issues),
-                    "auth_note": auth_note,
-                },
-            )
+        finding = build_finding(
+            RuleKey.TLS_INSECURE_COOKIE,
+            language="tls",
+            location=Location(target=target, component=f"Set-Cookie: {parsed.name}"),
+            algorithm="Set-Cookie",
+            severity=severity,
+            cwe_id=cwe_id,
+            context={
+                "cookie_label": cookie_label,
+                "cookie_issues": ", ".join(issues),
+                "auth_note": auth_note,
+            },
         )
+        dedup_key = parsed.name.lower()
+        existing = findings_by_name.get(dedup_key)
+        if existing is None or _SEVERITY_RANK[finding.severity] < _SEVERITY_RANK[existing.severity]:
+            findings_by_name[dedup_key] = finding
+
+
+def _fetch_and_inspect_http(
+    request_url: str,
+    *,
+    scheme: str,
+    host: str,
+    port: int,
+    target: str,
+    timeout: float,
+    max_redirects: int,
+    http_verify_tls: bool,
+    report: ScanReport,
+    metadata: TLSMetadata,
+) -> None:
+    """Stream passive HTTP GET headers with manual same-host redirect handling."""
+    origin_host = host.lower()
+    origin_port = port
+    current_url = request_url
+    current_scheme = scheme
+    current_target = target
+    redirects_followed = 0
+    last_https_hsts: tuple[str, str | None] | None = None
+    cookie_findings_by_name: dict[str, CryptoFinding] = {}
+
+    with httpx.Client(
+        timeout=timeout,
+        follow_redirects=False,
+        verify=http_verify_tls,
+        headers={"User-Agent": f"CryptoSpec/{__version__} (Passive Security Audit)"},
+    ) as client:
+        while True:
+            with client.stream("GET", current_url) as response:
+                metadata.http_status = response.status_code
+                status_code = response.status_code
+                hsts_raw = response.headers.get("strict-transport-security")
+                raw_cookies = response.headers.get_list("set-cookie")
+                location_hdr = response.headers.get("location")
+
+            if current_scheme == "https":
+                last_https_hsts = (current_target, hsts_raw)
+
+            _inspect_set_cookie_headers(
+                raw_cookies,
+                scheme=current_scheme,
+                target=current_target,
+                metadata=metadata,
+                findings_by_name=cookie_findings_by_name,
+            )
+
+            if status_code not in _REDIRECT_STATUS_CODES or not location_hdr:
+                break
+
+            resolved_next = urljoin(current_url, location_hdr.strip())
+            try:
+                next_scheme, next_host, next_port, next_request_url = _parse_and_validate_url(
+                    resolved_next
+                )
+            except ValueError:
+                metadata.redirect_note = (
+                    "Stopped at invalid or non-HTTP redirect target "
+                    f"({_redact_url_for_display(resolved_next)})"
+                )
+                break
+
+            next_target = _build_safe_target(next_scheme, next_host, next_port)
+
+            if current_scheme == "https" and next_scheme == "http":
+                report.findings.append(
+                    build_finding(
+                        RuleKey.TLS_PLAINTEXT_HTTP,
+                        language="tls",
+                        location=Location(
+                            target=target,
+                            component="HTTP Redirect (HTTPS -> HTTP Downgrade)",
+                        ),
+                        algorithm="HTTP (Plaintext Downgrade)",
+                    )
+                )
+                metadata.redirect_note = (
+                    f"Stopped at HTTPS -> HTTP downgrade redirect to {next_target}"
+                )
+                break
+
+            if next_host.lower() != origin_host:
+                metadata.redirect_note = f"Stopped at cross-host redirect to {next_target}"
+                break
+
+            if not http_verify_tls and next_port != origin_port:
+                metadata.redirect_note = (
+                    f"Stopped at redirect to unverified port ({next_target})"
+                )
+                break
+
+            if redirects_followed >= max_redirects:
+                report.errors.append(
+                    f"HTTP request exceeded redirect limit ({max_redirects}) for {target}."
+                )
+                break
+
+            redirects_followed += 1
+            current_url = next_request_url
+            current_scheme = next_scheme
+            current_target = next_target
+
+    if last_https_hsts is not None:
+        _inspect_hsts_header(
+            last_https_hsts[1],
+            target=last_https_hsts[0],
+            report=report,
+            metadata=metadata,
+        )
+    report.findings.extend(cookie_findings_by_name.values())
 
 
 def analyze_web_tls(
@@ -665,7 +899,7 @@ def analyze_web_tls(
     now: datetime | None = None,
 ) -> ScanReport:
     """Passively audit a web endpoint's TLS protocol, ciphers, X.509 cert, and HTTP headers."""
-    safe_input_label = sanitize_display_text(url, max_length=160) or "<empty>"
+    safe_input_label = _redact_url_for_display(url)
     if timeout <= 0:
         report = ScanReport(target=safe_input_label, scan_type="web")
         report.errors.append("Timeout must be greater than 0 seconds.")
@@ -681,7 +915,12 @@ def analyze_web_tls(
     target = _build_safe_target(scheme, host, port)
     metadata = TLSMetadata(url=target, scheme=scheme, host=host, port=port)
     report = ScanReport(target=target, scan_type="web", tls_metadata=metadata)
-    current_time = now or datetime.now(UTC)
+    if now is None:
+        current_time = datetime.now(UTC)
+    elif now.tzinfo is None:
+        current_time = now.replace(tzinfo=UTC)
+    else:
+        current_time = now.astimezone(UTC)
 
     http_verify_tls = True
     tls_reachable = True
@@ -814,21 +1053,18 @@ def analyze_web_tls(
                     now=current_time,
                 )
 
-    # Single passive HTTP GET request to inspect HSTS and Set-Cookie headers
+    # Stream passive HTTP GET headers with bounded, same-host manual redirect handling
     if tls_reachable:
         try:
-            with httpx.Client(
-                timeout=timeout,
-                follow_redirects=True,
-                max_redirects=max_redirects,
-                verify=http_verify_tls,
-                headers={"User-Agent": f"CryptoSpec/{__version__} (Passive Security Audit)"},
-            ) as client:
-                response = client.get(request_url)
-            _inspect_http_response(
-                response,
+            _fetch_and_inspect_http(
+                request_url,
                 scheme=scheme,
+                host=host,
+                port=port,
                 target=target,
+                timeout=timeout,
+                max_redirects=max_redirects,
+                http_verify_tls=http_verify_tls,
                 report=report,
                 metadata=metadata,
             )
@@ -840,8 +1076,7 @@ def analyze_web_tls(
             )
         except httpx.RequestError as exc:
             report.errors.append(
-                f"HTTP request failed for {target}: "
-                f"{sanitize_display_text(str(exc), max_length=160)}"
+                f"HTTP request failed for {target}: {_redact_error_message(str(exc))}"
             )
 
     return report
