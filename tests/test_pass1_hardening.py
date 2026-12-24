@@ -186,12 +186,21 @@ def test_rule_registry_covers_all_rule_keys() -> None:
     assert set(RULE_REGISTRY.keys()) == set(RuleKey)
     for key, spec in RULE_REGISTRY.items():
         assert spec.key == key
-        assert spec.py_rule_id.startswith("CS-PY-")
-        assert spec.js_rule_id.startswith("CS-JS-")
-        assert spec.remediation_py
-        assert spec.remediation_js
-        assert spec.ai_fix_prompt_py
-        assert spec.ai_fix_prompt_js
+        if key.value.startswith("TLS_"):
+            assert spec.tls_rule_id is not None and spec.tls_rule_id.startswith("CS-TLS-")
+            assert spec.remediation_tls
+            assert spec.ai_fix_prompt_tls
+        elif key.value.startswith("TOK_"):
+            assert spec.tok_rule_id is not None and spec.tok_rule_id.startswith("CS-TOK-")
+            assert spec.remediation_tok
+            assert spec.ai_fix_prompt_tok
+        else:
+            assert spec.py_rule_id is not None and spec.py_rule_id.startswith("CS-PY-")
+            assert spec.js_rule_id is not None and spec.js_rule_id.startswith("CS-JS-")
+            assert spec.remediation_py
+            assert spec.remediation_js
+            assert spec.ai_fix_prompt_py
+            assert spec.ai_fix_prompt_js
 
 
 # ------------------------------------------------------------------

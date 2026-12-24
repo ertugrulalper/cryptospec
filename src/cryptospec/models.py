@@ -45,16 +45,59 @@ class CryptoCategory(StrEnum):
     JWT = "JWT"
     COMPARISON = "COMPARISON"
     PROTOCOL = "PROTOCOL"
+    CERTIFICATE = "CERTIFICATE"
+    TOKEN = "TOKEN"
 
 
 class Location(BaseModel):
-    """Source code or endpoint location associated with a finding or asset."""
+    """Source code, web endpoint, or token location associated with a finding or asset."""
 
     file_path: str | None = None
     start_line: int | None = None
     end_line: int | None = None
     snippet: str | None = None
     target: str | None = None
+    component: str | None = None
+
+
+class TLSMetadata(BaseModel):
+    """Passive TLS handshake, certificate, and HTTP metadata for scan-web reports."""
+
+    url: str
+    scheme: str
+    host: str
+    port: int
+    protocol_version: str | None = None
+    cipher_suite: str | None = None
+    cipher_bits: int | None = None
+    has_pfs: bool | None = None
+    cert_verified: bool | None = None
+    cert_subject: str | None = None
+    cert_issuer: str | None = None
+    cert_key_type: str | None = None
+    cert_key_bits: int | None = None
+    cert_signature_algorithm: str | None = None
+    cert_not_after: str | None = None
+    cert_days_remaining: int | None = None
+    http_status: int | None = None
+    hsts_header: str | None = None
+    cookies_inspected: int = 0
+
+
+class TokenMetadata(BaseModel):
+    """Passive structural and entropy metadata for scan-token reports."""
+
+    masked_token: str
+    token_type: str
+    length: int
+    shannon_bits_per_char: float
+    total_shannon_bits: float
+    alphabet_name: str
+    effective_entropy_bits: float
+    jwt_algorithm: str | None = None
+    jwt_header_keys: list[str] = Field(default_factory=list)
+    jwt_claim_keys: list[str] = Field(default_factory=list)
+    jwt_expires_at: str | None = None
 
 
 class CryptoFinding(BaseModel):
@@ -107,6 +150,8 @@ class ScanReport(BaseModel):
     findings: list[CryptoFinding] = Field(default_factory=list)
     assets: list[CryptoAsset] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
+    tls_metadata: TLSMetadata | None = None
+    token_metadata: TokenMetadata | None = None
 
     def severity_counts(self) -> dict[Severity, int]:
         """Return counts of findings grouped by severity."""
