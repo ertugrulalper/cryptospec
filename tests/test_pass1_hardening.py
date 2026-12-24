@@ -5,6 +5,7 @@ from __future__ import annotations
 from io import StringIO
 from pathlib import Path
 
+import pytest
 from rich.console import Console
 
 from cryptospec.analyzers import (
@@ -32,7 +33,7 @@ def _render_to_str(report_target: Path) -> str:
         analyzers=[PythonASTAnalyzer(), JsTsASTAnalyzer()],
     )
     buf = StringIO()
-    console = Console(file=buf, width=160, force_terminal=False, color_system=None)
+    console = Console(file=buf, width=240, force_terminal=False, color_system=None)
     render_terminal_report(report, console=console)
     return buf.getvalue()
 
@@ -40,7 +41,10 @@ def _render_to_str(report_target: Path) -> str:
 # ------------------------------------------------------------------
 # C1 & M4: Markup Escaping & Prompt-Injection Safety
 # ------------------------------------------------------------------
-def test_nextjs_bracket_path_preserved_in_terminal_output(tmp_path: Path) -> None:
+def test_nextjs_bracket_path_preserved_in_terminal_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     page = tmp_path / "app" / "[slug]" / "page.tsx"
     page.parent.mkdir(parents=True)
     page.write_text(
@@ -48,7 +52,9 @@ def test_nextjs_bracket_path_preserved_in_terminal_output(tmp_path: Path) -> Non
         'export const h = crypto.createHash("md5").update("x").digest("hex");\n',
         encoding="utf-8",
     )
-    rendered = _render_to_str(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    rendered = _render_to_str(Path("app/[slug]"))
+    assert "Target: app/[slug]" in rendered
     assert "app/[slug]/page.tsx:2" in rendered
 
 

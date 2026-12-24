@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 from pathlib import Path
 from unittest.mock import patch
@@ -25,8 +26,20 @@ from cryptospec.models import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CLI_ENV = {"COLUMNS": "160"}
+CLI_ENV: dict[str, str] = {
+    "NO_COLOR": "1",
+    "TERM": "dumb",
+    "COLUMNS": "120",
+    "FORCE_COLOR": "",
+    "CLICOLOR_FORCE": "",
+}
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 runner = CliRunner()
+
+
+def _strip_ansi(text: str) -> str:
+    """Strip ANSI CSI escape sequences for deterministic CLI text assertions."""
+    return _ANSI_ESCAPE_RE.sub("", text)
 
 
 def test_cli_version_flag() -> None:
@@ -47,12 +60,13 @@ def test_cli_help() -> None:
     """--help prints usage text and lists scan-code, scan-web, scan-token, and mcp."""
     result = runner.invoke(app, ["--help"], env=CLI_ENV)
     assert result.exit_code == 0
-    assert "CryptoSpec" in result.output
-    assert "--version" in result.output
-    assert "scan-code" in result.output
-    assert "scan-web" in result.output
-    assert "scan-token" in result.output
-    assert "mcp" in result.output
+    plain_output = _strip_ansi(result.output)
+    assert "CryptoSpec" in plain_output
+    assert "--version" in plain_output
+    assert "scan-code" in plain_output
+    assert "scan-web" in plain_output
+    assert "scan-token" in plain_output
+    assert "mcp" in plain_output
 
 
 def test_cli_scan_code_vulnerable_exits_nonzero_by_default() -> None:
@@ -417,8 +431,9 @@ def test_cli_mcp_help_and_root_validation(tmp_path: Path) -> None:
     """cryptospec mcp exposes --root and --allow-private-ips and validates --root strictly."""
     help_res = runner.invoke(app, ["mcp", "--help"], env=CLI_ENV)
     assert help_res.exit_code == 0
-    assert "--root" in help_res.output
-    assert "--allow-private-ips" in help_res.output
+    plain_help = _strip_ansi(help_res.output)
+    assert "--root" in plain_help
+    assert "--allow-private-ips" in plain_help
 
     # Non-existent --root fails cleanly on stderr with exit code 2
     missing_dir = tmp_path / "does_not_exist"
