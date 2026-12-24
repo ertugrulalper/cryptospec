@@ -1,11 +1,38 @@
 [project]
 name = "cryptospec"
 version = "0.1.0"
-description = "AI-native cryptography auditing CLI, lightweight CycloneDX CBOM generator, and MCP server"
+description = "Cryptography auditing CLI, CycloneDX v1.6 CBOM generator, and MCP server for Python, JS/TS, TLS, and tokens"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "Ertugrul Alper", email = "ertugrulalper.itu@gmail.com" }
+    { name = "Ertugrul Alper" }
 ]
 requires-python = ">=3.11"
+keywords = [
+    "cryptography",
+    "security",
+    "appsec",
+    "cbom",
+    "cyclonedx",
+    "pqc",
+    "post-quantum",
+    "mcp",
+    "sast",
+    "tls",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Security :: Cryptography",
+    "Typing :: Typed",
+]
 dependencies = [
     "certifi>=2026.11.20",
     "cryptography>=51.0.1",
@@ -19,6 +46,11 @@ dependencies = [
     "tree-sitter-typescript>=0.23.2",
     "typer>=0.29.5",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ertugrulalper/cryptospec"
+Repository = "https://github.com/ertugrulalper/cryptospec"
+Issues = "https://github.com/ertugrulalper/cryptospec/issues"
 
 [project.scripts]
 cryptospec = "cryptospec.cli:app"
